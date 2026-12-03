@@ -1,0 +1,19 @@
+[package]
+name = "torcular-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "torcular-gui"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.2", default-features = false, features = ["wayland"] }
+libc = "=0.2.189"
+image = { version = "0.25", default-features = false, features = ["png"] }
+torcular-syntax = { path = "../torcular-syntax" }
+torcular-content = { path = "../torcular-content" }
+torcular-render = { path = "../torcular-render" }
