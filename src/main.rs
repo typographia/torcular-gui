@@ -647,26 +647,21 @@ impl Render for Viewer {
                                                 ));
                                             }
                                             for line in &ink_lines {
-                                                for pair in line.windows(2) {
-                                                    let (ax, ay) = map(pair[0].0, pair[0].1);
-                                                    let (bx, by) = map(pair[1].0, pair[1].1);
-                                                    window.paint_quad(quad(
-                                                        Bounds {
-                                                            origin: point(
-                                                                px(ax.min(bx) - 1.0),
-                                                                px(ay.min(by) - 1.0),
-                                                            ),
-                                                            size: size(
-                                                                px((ax - bx).abs().max(2.0)),
-                                                                px((ay - by).abs().max(2.0)),
-                                                            ),
-                                                        },
-                                                        px(1.0),
-                                                        rgb(0xd04040),
-                                                        px(0.0),
-                                                        gpui::transparent_black(),
-                                                        Default::default(),
-                                                    ));
+                                                if line.len() < 2 {
+                                                    continue;
+                                                }
+                                                let mut builder =
+                                                    gpui::PathBuilder::stroke(px(2.0));
+                                                for (index, cell) in line.iter().enumerate() {
+                                                    let (x, y) = map(cell.0, cell.1);
+                                                    if index == 0 {
+                                                        builder.move_to(point(px(x), px(y)));
+                                                    } else {
+                                                        builder.line_to(point(px(x), px(y)));
+                                                    }
+                                                }
+                                                if let Ok(path) = builder.build() {
+                                                    window.paint_path(path, rgb(0xd04040));
                                                 }
                                             }
                                         }
