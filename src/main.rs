@@ -30,8 +30,15 @@ struct InkStroke {
     points: Vec<(f32, f32)>,
 }
 
+#[derive(Clone)]
+struct HighlightMark {
+    page: u32,
+    rects: Vec<[f32; 4]>,
+}
+
 enum UndoStep {
     Stroke,
+    Highlight,
     Field {
         name: String,
         previous: Option<String>,
@@ -111,6 +118,7 @@ struct Viewer {
     mode: Mode,
     selection: Option<Selection>,
     strokes: Vec<InkStroke>,
+    highlights: Vec<HighlightMark>,
     undo: Vec<UndoStep>,
     draft: Option<Vec<(f32, f32)>>,
     status: Option<String>,
@@ -153,6 +161,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         mode: Mode::Select,
         selection: None,
         strokes: Vec::new(),
+        highlights: Vec::new(),
         undo: Vec::new(),
         draft: None,
         status: None,
@@ -485,6 +494,27 @@ impl Viewer {
         }
     }
 
+    fn highlight_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.take() else {
+            self.status = Some("select text before highlighting".to_string());
+            cx.notify();
+            return;
+        };
+        if selection.rects.is_empty() {
+            self.status = Some("select text before highlighting".to_string());
+            cx.notify();
+            return;
+        }
+        let lines = selection.rects.len();
+        self.highlights.push(HighlightMark {
+            page: self.pages[self.page].index,
+            rects: selection.rects,
+        });
+        self.undo.push(UndoStep::Highlight);
+        self.status = Some(format!("highlighted {lines} line(s), Save to write"));
+        cx.notify();
+    }
+
     fn hit_widget(&self, point: (f32, f32)) -> Option<usize> {
         self.widgets.iter().position(|widget| {
             !widget.read_only
@@ -559,7 +589,7 @@ impl Viewer {
     }
 
     fn save_annotations(&mut self, cx: &mut Context<Self>) {
-        if self.strokes.is_empty() && self.form_values.is_empty() {
+        if self.strokes.is_empty() && self.highlights.is_empty() && self.form_values.is_empty() {
             self.status = Some("nothing to save".to_string());
             cx.notify();
             return;
@@ -574,6 +604,7 @@ impl Viewer {
         };
         let file = PdfFile::from_bytes(bytes);
         let strokes = self.strokes.clone();
+        let highlights = self.highlights.clone();
         let output = self.edit_output_path();
         if let Some(parent) = output.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
@@ -608,6 +639,16 @@ impl Viewer {
                     ..Default::default()
                 };
                 torcular_write::annotation::create_ink_annotation(document, &spec)?;
+            }
+            for mark in &highlights {
+                let spec = torcular_write::annotation::HighlightAnnotation {
+                    page: mark.page,
+                    rects: mark.rects.clone(),
+                    color: [1.0, 1.0, 0.0],
+                    opacity: 0.4,
+                    contents: None,
+                };
+                torcular_write::annotation::create_highlight_annotation(document, &spec)?;
             }
             Ok(())
         });
@@ -676,6 +717,10 @@ impl Viewer {
             Some(UndoStep::Stroke) => {
                 self.strokes.pop();
                 self.status = Some("undid ink stroke".to_string());
+            }
+            Some(UndoStep::Highlight) => {
+                self.highlights.pop();
+                self.status = Some("undid highlight".to_string());
             }
             Some(UndoStep::Field { name, previous }) => match previous {
                 Some(value) => {
@@ -808,6 +853,12 @@ impl Render for Viewer {
             .as_ref()
             .map(|selection| selection.rects.clone())
             .unwrap_or_default();
+        let highlight_rects: Vec<[f32; 4]> = self
+            .highlights
+            .iter()
+            .filter(|mark| mark.page == page_number)
+            .flat_map(|mark| mark.rects.iter().copied())
+            .collect();
         let mut ink_lines: Vec<Vec<(f32, f32)>> = self
             .strokes
             .iter()
@@ -905,6 +956,11 @@ impl Render for Viewer {
                     cx.notify();
                 })))
                 .child(
+                    button("highlight", "Highlight").on_click(cx.listener(|this, _, _, cx| {
+                        this.highlight_selection(cx);
+                    })),
+                )
+                .child(
                     button("copy", "Copy").on_click(cx.listener(|this, _, _, cx| {
                         this.copy_selection(cx);
                     })),
@@ -958,6 +1014,24 @@ impl Render for Viewer {
                                                 },
                                                 px(4.0),
                                                 rgb(0x30ff30),
+                                                px(0.0),
+                                                gpui::transparent_black(),
+                                                Default::default(),
+                                            ));
+                                        }
+                                        for rect in &highlight_rects {
+                                            let (ax, ay) = map(rect[0], rect[3]);
+                                            let (bx, by) = map(rect[2], rect[1]);
+                                            window.paint_quad(quad(
+                                                Bounds {
+                                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
+                                                    size: size(
+                                                        px((bx - ax).abs().max(1.0)),
+                                                        px((by - ay).abs().max(1.0)),
+                                                    ),
+                                                },
+                                                px(0.0),
+                                                gpui::yellow().opacity(0.35),
                                                 px(0.0),
                                                 gpui::transparent_black(),
                                                 Default::default(),

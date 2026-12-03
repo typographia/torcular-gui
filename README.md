@@ -27,6 +27,8 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 - Select: drag across text to highlight glyph boxes, Copy puts the text on the
   clipboard.
 - Ink: drag to draw; strokes are written as Ink annotations on Save.
+- Highlight: select text, press Highlight, and Save writes a /Highlight
+  annotation (/QuadPoints per line, Multiply appearance) over the selection.
 - Forms: click a text field and type.  The field shows a yellow overlay with
   the live value while it is being edited; Enter commits and saves.
 - Keyboard: Enter commits (and saves), Esc cancels, Tab commits and moves to
