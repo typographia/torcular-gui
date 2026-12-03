@@ -18,3 +18,4 @@ torcular-syntax = { path = "../torcular-syntax" }
 torcular-content = { path = "../torcular-content" }
 torcular-render = { path = "../torcular-render" }
 torcular-write = { path = "../torcular-write" }
+tiny-skia = "0.12"

@@ -26,9 +26,10 @@ struct Raster {
     width: u32,
     height: u32,
     lines: Vec<PageLine>,
+    transform: tiny_skia::Transform,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Select,
     Ink,
@@ -73,6 +74,7 @@ struct Viewer {
     shown_width: f32,
     shown_height: f32,
     lines: Vec<PageLine>,
+    transform: Option<tiny_skia::Transform>,
     rendering: bool,
     pending: bool,
     error: Option<String>,
@@ -81,6 +83,7 @@ struct Viewer {
     strokes: Vec<Vec<(f32, f32)>>,
     draft: Option<Vec<(f32, f32)>>,
     status: Option<String>,
+    last_click: Option<(f32, f32)>,
 }
 
 fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
@@ -105,6 +108,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         shown_width: 1.0,
         shown_height: 1.0,
         lines: Vec::new(),
+        transform: None,
         rendering: false,
         pending: false,
         error: None,
@@ -113,7 +117,45 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         strokes: Vec::new(),
         draft: None,
         status: None,
+        last_click: None,
     })
+}
+
+fn pick_lines<'a>(lines: &'a [PageLine], rect: [f32; 4]) -> Vec<&'a PageLine> {
+    let [x0, y0, x1, y1] = rect;
+    let (x0, y0, x1, y1) = (x0 - 2.0, y0 - 3.0, x1 + 2.0, y1 + 3.0);
+    let mut picked: Vec<&PageLine> = lines
+        .iter()
+        .filter(|line| {
+            let [lx0, ly0, lx1, ly1] = line.bbox;
+            lx1 >= x0 && lx0 <= x1 && ly1 >= y0 && ly0 <= y1
+        })
+        .collect();
+    if picked.is_empty() && (x1 - x0) < 6.0 && (y1 - y0) < 6.0 {
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        if let Some(line) = lines.iter().min_by(|a, b| {
+            let da = (a.bbox[0] + a.bbox[2] - 2.0 * cx).abs()
+                + (a.bbox[1] + a.bbox[3] - 2.0 * cy).abs();
+            let db = (b.bbox[0] + b.bbox[2] - 2.0 * cx).abs()
+                + (b.bbox[1] + b.bbox[3] - 2.0 * cy).abs();
+            da.total_cmp(&db)
+        }) {
+            picked.push(line);
+        }
+    }
+    picked
+}
+
+fn select_text(lines: &[PageLine], rect: [f32; 4]) -> (String, usize) {
+    let picked = pick_lines(lines, rect);
+    let mut text = String::new();
+    for line in &picked {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&line.text);
+    }
+    (text, picked.len())
 }
 
 fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raster, String> {
@@ -165,6 +207,7 @@ fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raste
         width,
         height,
         lines,
+        transform: viewport.transform(),
     })
 }
 
@@ -173,12 +216,13 @@ impl Viewer {
         self.dpi / 72.0
     }
 
-    fn to_points(&self, local: (f32, f32), bounds: Bounds<gpui::Pixels>) -> (f32, f32) {
-        let scale = self.pixels_per_point();
-        (
-            (local.0 - f32::from(bounds.origin.x)) / scale,
-            (local.1 - f32::from(bounds.origin.y)) / scale,
-        )
+    fn to_points(&self, local: (f32, f32), origin: (f32, f32)) -> (f32, f32) {
+        let Some(transform) = self.transform.and_then(|t| t.invert()) else {
+            return (0.0, 0.0);
+        };
+        let mut point = tiny_skia::Point::from_xy(local.0 - origin.0, local.1 - origin.1);
+        transform.map_point(&mut point);
+        (point.x, point.y)
     }
 
     fn set_raster(&mut self, raster: Raster) {
@@ -193,6 +237,7 @@ impl Viewer {
         self.shown_width = raster.width as f32;
         self.shown_height = raster.height as f32;
         self.lines = raster.lines;
+        self.transform = Some(raster.transform);
         self.error = None;
     }
 
@@ -254,6 +299,9 @@ impl Viewer {
     }
 
     fn begin_drag(&mut self, point: (f32, f32)) {
+        self.last_click = Some(point);
+        self.status = Some(format!("click at ({:.1}, {:.1}) pt", point.0, point.1));
+        eprintln!("torcular-gui: begin drag at {point:?} mode={:?}", self.mode);
         match self.mode {
             Mode::Select => self.selection = Some(Selection::new(point)),
             Mode::Ink => self.draft = Some(vec![point]),
@@ -261,6 +309,12 @@ impl Viewer {
     }
 
     fn drag_to(&mut self, point: (f32, f32)) {
+        let page_width = self.shown_width / self.pixels_per_point();
+        let page_height = self.shown_height / self.pixels_per_point();
+        let point = (
+            point.0.clamp(0.0, page_width),
+            point.1.clamp(0.0, page_height),
+        );
         match self.mode {
             Mode::Select => {
                 if let Some(selection) = &mut self.selection {
@@ -287,25 +341,29 @@ impl Viewer {
                 let Some(selection) = &mut self.selection else {
                     return;
                 };
-                let [x0, y0, x1, y1] = selection.rect();
+                let rect = selection.rect();
+                let picked = pick_lines(&self.lines, rect);
                 let mut text = String::new();
                 let mut rects = Vec::new();
-                for line in &self.lines {
-                    let [lx0, ly0, lx1, ly1] = line.bbox;
-                    if lx1 >= x0 && lx0 <= x1 && ly1 >= y0 && ly0 <= y1 {
-                        if !text.is_empty() {
-                            text.push('\n');
-                        }
-                        text.push_str(&line.text);
-                        rects.push(line.bbox);
+                for line in &picked {
+                    if !text.is_empty() {
+                        text.push('\n');
                     }
+                    text.push_str(&line.text);
+                    rects.push(line.bbox);
                 }
+                eprintln!(
+                    "torcular-gui: selection {} line(s) {} chars",
+                    rects.len(),
+                    text.chars().count()
+                );
                 selection.text = text;
                 selection.rects = rects;
             }
             Mode::Ink => {
                 if let Some(draft) = self.draft.take() {
                     if draft.len() >= 2 {
+                        eprintln!("torcular-gui: ink stroke {} points", draft.len());
                         self.strokes.push(draft);
                     }
                 }
@@ -428,6 +486,8 @@ impl Render for Viewer {
         }
         let entity = cx.entity();
         let paint_entity = entity.clone();
+        let last_click = self.last_click;
+        let transform = self.transform;
         div()
             .flex()
             .flex_col()
@@ -494,44 +554,71 @@ impl Render for Viewer {
                                 canvas(
                                     |bounds, _, _| bounds,
                                     move |bounds, _, window, _cx| {
-                                        let origin = bounds.origin;
-                                        let scale = dpi / 72.0;
-                                        for rect in &selection_rects {
-                                            let x = f32::from(origin.x) + rect[0] * scale;
-                                            let y = f32::from(origin.y) + (height - rect[3]) * scale;
-                                            let w = (rect[2] - rect[0]) * scale;
-                                            let h = (rect[3] - rect[1]) * scale;
-                                            window.paint_quad(quad(
-                                                Bounds {
-                                                    origin: point(px(x), px(y)),
-                                                    size: size(px(w), px(h)),
-                                                },
-                                                px(2.0),
-                                                gpui::blue().opacity(0.25),
-                                                px(0.0),
-                                                gpui::transparent_black(),
-                                                Default::default(),
-                                            ));
-                                        }
-                                        for line in &ink_lines {
-                                            for pair in line.windows(2) {
-                                                let (ax, ay) = pair[0];
-                                                let (bx, by) = pair[1];
-                                                let x0 = f32::from(origin.x) + ax.min(bx) * scale;
-                                                let y0 = f32::from(origin.y) + (height - ay.max(by)) * scale;
-                                                let w = ((ax - bx).abs() * scale).max(1.0);
-                                                let h = ((ay - by).abs() * scale).max(2.0);
+                                        let ox = f32::from(bounds.origin.x);
+                                        let oy = f32::from(bounds.origin.y);
+                                        if let Some(t) = transform {
+                                            let map = |x: f32, y: f32| {
+                                                let mut p = tiny_skia::Point::from_xy(x, y);
+                                                t.map_point(&mut p);
+                                                (ox + p.x, oy + p.y)
+                                            };
+                                            if let Some(click) = last_click {
+                                                let (mx, my) = map(click.0, click.1);
                                                 window.paint_quad(quad(
                                                     Bounds {
-                                                        origin: point(px(x0), px(y0)),
-                                                        size: size(px(w), px(h)),
+                                                        origin: point(px(mx - 4.0), px(my - 4.0)),
+                                                        size: size(px(8.0), px(8.0)),
                                                     },
-                                                    px(1.0),
-                                                    rgb(0xd04040),
+                                                    px(4.0),
+                                                    rgb(0x30ff30),
                                                     px(0.0),
                                                     gpui::transparent_black(),
                                                     Default::default(),
                                                 ));
+                                            }
+                                            for rect in &selection_rects {
+                                                let (ax, ay) = map(rect[0], rect[3]);
+                                                let (bx, by) = map(rect[2], rect[1]);
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(
+                                                            px(ax.min(bx)),
+                                                            px(ay.min(by)),
+                                                        ),
+                                                        size: size(
+                                                            px((bx - ax).abs().max(1.0)),
+                                                            px((by - ay).abs().max(1.0)),
+                                                        ),
+                                                    },
+                                                    px(2.0),
+                                                    gpui::blue().opacity(0.25),
+                                                    px(0.0),
+                                                    gpui::transparent_black(),
+                                                    Default::default(),
+                                                ));
+                                            }
+                                            for line in &ink_lines {
+                                                for pair in line.windows(2) {
+                                                    let (ax, ay) = map(pair[0].0, pair[0].1);
+                                                    let (bx, by) = map(pair[1].0, pair[1].1);
+                                                    window.paint_quad(quad(
+                                                        Bounds {
+                                                            origin: point(
+                                                                px(ax.min(bx) - 1.0),
+                                                                px(ay.min(by) - 1.0),
+                                                            ),
+                                                            size: size(
+                                                                px((ax - bx).abs().max(2.0)),
+                                                                px((ay - by).abs().max(2.0)),
+                                                            ),
+                                                        },
+                                                        px(1.0),
+                                                        rgb(0xd04040),
+                                                        px(0.0),
+                                                        gpui::transparent_black(),
+                                                        Default::default(),
+                                                    ));
+                                                }
                                             }
                                         }
 
@@ -542,7 +629,7 @@ impl Render for Viewer {
                                             }
                                             let local = (f32::from(event.position.x), f32::from(event.position.y));
                                             down.update(cx, |view, cx| {
-                                                let pt = view.to_points(local, bounds);
+                                                let pt = view.to_points(local, (f32::from(bounds.origin.x), f32::from(bounds.origin.y)));
                                                 view.begin_drag(pt);
                                                 cx.notify();
                                             });
@@ -557,7 +644,7 @@ impl Render for Viewer {
                                                 if view.selection.is_none() && view.draft.is_none() {
                                                     return;
                                                 }
-                                                let pt = view.to_points(local, bounds);
+                                                let pt = view.to_points(local, (f32::from(bounds.origin.x), f32::from(bounds.origin.y)));
                                                 view.drag_to(pt);
                                                 cx.notify();
                                             });
@@ -586,10 +673,23 @@ fn main() {
     let mut path = None;
     let mut page = None;
     let mut selftest = false;
+    let mut select = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--selftest" => selftest = true,
             "--page" => page = args.next().and_then(|value| value.parse::<u32>().ok()),
+            "--lines" => {
+                select = Some([-1.0, -1.0, -1.0, -1.0]);
+            }
+            "--select" => {
+                select = args.next().and_then(|value| {
+                    let parts = value
+                        .split(',')
+                        .filter_map(|part| part.trim().parse::<f32>().ok())
+                        .collect::<Vec<_>>();
+                    (parts.len() == 4).then(|| [parts[0], parts[1], parts[2], parts[3]])
+                })
+            }
             other => path = Some(other.to_string()),
         }
     }
@@ -604,6 +704,36 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(rect) = select {
+        if rect == [-1.0, -1.0, -1.0, -1.0] {
+            let raster =
+                match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
+                    Ok(raster) => raster,
+                    Err(error) => {
+                        eprintln!("torcular-gui: {error}");
+                        std::process::exit(1);
+                    }
+                };
+            for line in &raster.lines {
+                println!(
+                    "{:.3} {:.3} {:.3} {:.3}\t{}",
+                    line.bbox[0], line.bbox[1], line.bbox[2], line.bbox[3], line.text
+                );
+            }
+            return;
+        }
+        let raster = match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
+            Ok(raster) => raster,
+            Err(error) => {
+                eprintln!("torcular-gui: {error}");
+                std::process::exit(1);
+            }
+        };
+        let (text, count) = select_text(&raster.lines, rect);
+        println!("{count} line(s):");
+        println!("{text}");
+        return;
+    }
     if selftest {
         let raster = render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi)
             .map_err(|error| {
