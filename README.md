@@ -35,6 +35,10 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 - Links: clicking a /Link annotation jumps to its internal page or opens the
   URI with the platform handler; unsupported targets are reported in the
   status bar.
+- Find: Ctrl+F opens a find bar.  Typing matches the loaded page
+  case-insensitively, Enter cycles through the hits and, when the page has
+  none, keeps searching page by page until the document ends; Esc closes.
+  Matches are drawn yellow with the active hit in orange.
 - Caret mode places a /Caret mark at the click (drawn as a thin red bar);
   Stamp mode places a DRAFT /Stamp whose appearance is a bordered Helvetica
   label.  Both are saved with the document and undone with Ctrl+Z.

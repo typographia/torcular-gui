@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, DispatchPhase, FocusHandle, KeyDownEvent,
+    App, Application, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage,
     SharedString, Window, WindowBounds, WindowOptions, canvas, div, img, point, prelude::*, px,
     quad, rgb, size,
@@ -150,6 +150,11 @@ struct Viewer {
     form_values: Vec<(String, String)>,
     editing: Option<usize>,
     edit_buffer: String,
+    find_open: bool,
+    find_query: String,
+    find_matches: Vec<[f32; 4]>,
+    find_index: usize,
+    find_forward: bool,
     transform: Option<tiny_skia::Transform>,
     rendering: bool,
     pending: bool,
@@ -197,6 +202,11 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         form_values: Vec::new(),
         editing: None,
         edit_buffer: String::new(),
+        find_open: false,
+        find_query: String::new(),
+        find_matches: Vec::new(),
+        find_index: 0,
+        find_forward: false,
         transform: None,
         rendering: false,
         pending: false,
@@ -501,6 +511,7 @@ impl Viewer {
             self.apply_cached(cached);
             self.rendering = false;
             self.pending = false;
+            self.after_render(cx);
             cx.notify();
             return;
         }
@@ -521,7 +532,10 @@ impl Viewer {
                     || (this.dpi - dpi).abs() > f32::EPSILON;
                 if !stale {
                     match result {
-                        Ok(raster) => this.set_raster(raster),
+                        Ok(raster) => {
+                            this.set_raster(raster);
+                            this.after_render(cx);
+                        }
                         Err(error) => this.error = Some(error),
                     }
                 }
@@ -545,6 +559,8 @@ impl Viewer {
             self.page = next;
             self.selection = None;
             self.draft = None;
+            self.find_matches.clear();
+            self.find_index = 0;
             self.request_render(cx);
             cx.notify();
         }
@@ -667,6 +683,122 @@ impl Viewer {
                     }
                 }
             }
+        }
+    }
+
+    /// Rectangles of every occurrence of the query on the loaded page, one
+    /// per matched glyph run.  Matching is case-insensitive and runs per text
+    /// line, which is how a reader's find works for simple queries.
+    fn find_matches_in(&self, query: &str) -> Vec<[f32; 4]> {
+        let needle = query.to_lowercase();
+        let mut rects = Vec::new();
+        if needle.is_empty() {
+            return rects;
+        }
+        for group in group_lines(self.lines.iter().collect()) {
+            let mut text = String::new();
+            let mut spans: Vec<(usize, usize, [f32; 4])> = Vec::new();
+            for cell in &group {
+                let start = text.len();
+                text.push_str(&cell.text);
+                spans.push((start, text.len(), cell.bbox));
+            }
+            let haystack = text.to_lowercase();
+            let mut offset = 0;
+            while let Some(position) = haystack[offset..].find(&needle) {
+                let start = offset + position;
+                let end = start + needle.len();
+                let mut union: Option<[f32; 4]> = None;
+                for (span_start, span_end, bbox) in &spans {
+                    if *span_end > start && *span_start < end {
+                        union = Some(match union {
+                            None => *bbox,
+                            Some(current) => [
+                                current[0].min(bbox[0]),
+                                current[1].min(bbox[1]),
+                                current[2].max(bbox[2]),
+                                current[3].max(bbox[3]),
+                            ],
+                        });
+                    }
+                }
+                if let Some(rect) = union {
+                    rects.push(rect);
+                }
+                offset = end.max(start + 1);
+                if offset >= haystack.len() {
+                    break;
+                }
+            }
+        }
+        rects
+    }
+
+    fn refresh_find(&mut self) {
+        self.find_matches = self.find_matches_in(&self.find_query);
+        self.find_index = 0;
+        self.find_forward = false;
+        let page = self.pages[self.page].index;
+        if self.find_query.is_empty() {
+            self.status = None;
+        } else if self.find_matches.is_empty() {
+            self.status = Some(format!("find: no match on page {page}"));
+        } else {
+            self.status = Some(format!(
+                "find: {} match(es) on page {page}",
+                self.find_matches.len()
+            ));
+        }
+    }
+
+    fn find_next(&mut self, cx: &mut Context<Self>) {
+        if self.find_query.is_empty() {
+            return;
+        }
+        if !self.find_matches.is_empty() {
+            self.find_index = (self.find_index + 1) % self.find_matches.len();
+            self.status = Some(format!(
+                "find: match {}/{} on page {}",
+                self.find_index + 1,
+                self.find_matches.len(),
+                self.pages[self.page].index
+            ));
+            cx.notify();
+            return;
+        }
+        if self.page + 1 < self.pages.len() {
+            self.find_forward = true;
+            self.status = Some("find: searching forward".to_string());
+            self.step(1, cx);
+        } else {
+            self.status = Some("find: no match to the end".to_string());
+            cx.notify();
+        }
+    }
+
+    /// Runs after a page bitmap is applied: continues a forward search that
+    /// started on an earlier page.
+    fn after_render(&mut self, cx: &mut Context<Self>) {
+        if !self.find_forward || self.find_query.is_empty() {
+            return;
+        }
+        let matches = self.find_matches_in(&self.find_query);
+        if matches.is_empty() {
+            if self.page + 1 < self.pages.len() {
+                self.step(1, cx);
+            } else {
+                self.find_forward = false;
+                self.status = Some("find: no match to the end".to_string());
+            }
+        } else {
+            self.find_forward = false;
+            let count = matches.len();
+            self.find_matches = matches;
+            self.find_index = 0;
+            self.status = Some(format!(
+                "find: {count} match(es) on page {}",
+                self.pages[self.page].index
+            ));
         }
     }
 
@@ -991,8 +1123,38 @@ impl Viewer {
                 "s" => self.save_annotations(cx),
                 "z" => self.undo(cx),
                 "c" => self.copy_selection(cx),
+                "f" => {
+                    self.find_open = true;
+                    self.refresh_find();
+                    cx.notify();
+                }
                 _ => {}
             }
+            return;
+        }
+        if self.find_open {
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.find_open = false;
+                    self.find_forward = false;
+                    self.find_matches.clear();
+                    self.status = None;
+                }
+                "enter" | "return" => self.find_next(cx),
+                "backspace" => {
+                    self.find_query.pop();
+                    self.refresh_find();
+                }
+                _ => {
+                    if let Some(text) = &keystroke.key_char {
+                        if !text.is_empty() && !text.chars().any(char::is_control) {
+                            self.find_query.push_str(text);
+                            self.refresh_find();
+                        }
+                    }
+                }
+            }
+            cx.notify();
             return;
         }
         if self.editing.is_none() {
@@ -1099,6 +1261,22 @@ impl Render for Viewer {
             .as_ref()
             .map(|selection| selection.rects.clone())
             .unwrap_or_default();
+        let find_rects: Vec<[f32; 4]> = if self.find_open {
+            self.find_matches.clone()
+        } else {
+            Vec::new()
+        };
+        let find_active = self.find_index;
+        let find_line = if self.find_matches.is_empty() {
+            format!("find: {}", self.find_query)
+        } else {
+            format!(
+                "find: {}   {}/{}",
+                self.find_query,
+                self.find_index + 1,
+                self.find_matches.len()
+            )
+        };
         let caret_rects: Vec<[f32; 4]> = self
             .carets
             .iter()
@@ -1240,6 +1418,17 @@ impl Render for Viewer {
         )
         .child(
             div()
+                .px_3()
+                .py_1()
+                .bg(rgb(0x34343a))
+                .text_sm()
+                .children(
+                    self.find_open
+                        .then(|| div().child(SharedString::from(find_line))),
+                ),
+        )
+        .child(
+            div()
                 .flex_1()
                 .id("page-scroll")
                 .overflow_scroll()
@@ -1281,6 +1470,28 @@ impl Render for Viewer {
                                                 px(4.0),
                                                 rgb(0x30ff30),
                                                 px(0.0),
+                                                gpui::transparent_black(),
+                                                Default::default(),
+                                            ));
+                                        }
+                                        for (index, rect) in find_rects.iter().enumerate() {
+                                            let (ax, ay) = map(rect[0], rect[3]);
+                                            let (bx, by) = map(rect[2], rect[1]);
+                                            window.paint_quad(quad(
+                                                Bounds {
+                                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
+                                                    size: size(
+                                                        px((bx - ax).abs().max(1.0)),
+                                                        px((by - ay).abs().max(1.0)),
+                                                    ),
+                                                },
+                                                px(0.0),
+                                                if index == find_active {
+                                                    gpui::rgba(0xff8c0080)
+                                                } else {
+                                                    gpui::rgba(0xffe00059)
+                                                },
+                                                px(if index == find_active { 2.0 } else { 0.0 }),
                                                 gpui::transparent_black(),
                                                 Default::default(),
                                             ));
@@ -1550,11 +1761,13 @@ fn main() {
     let mut dump_widgets = false;
     let mut dump_links = false;
     let mut snap = None;
+    let mut find_query = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--selftest" => selftest = true,
             "--widgets" => dump_widgets = true,
             "--links" => dump_links = true,
+            "--find" => find_query = args.next(),
             "--snap" => {
                 snap = args.next().and_then(|value| {
                     let parts = value
@@ -1591,6 +1804,25 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(query) = find_query {
+        let raster = match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
+            Ok(raster) => raster,
+            Err(error) => {
+                eprintln!("torcular-gui: {error}");
+                std::process::exit(1);
+            }
+        };
+        viewer.set_raster(raster);
+        let matches = viewer.find_matches_in(&query);
+        println!("{} match(es) for {query:?}", matches.len());
+        for rect in &matches {
+            println!(
+                "[{:.1},{:.1},{:.1},{:.1}]",
+                rect[0], rect[1], rect[2], rect[3]
+            );
+        }
+        return;
+    }
     if let Some(point) = snap {
         let raster = match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
             Ok(raster) => raster,
