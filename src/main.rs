@@ -123,7 +123,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
 
 fn pick_lines<'a>(lines: &'a [PageLine], rect: [f32; 4]) -> Vec<&'a PageLine> {
     let [x0, y0, x1, y1] = rect;
-    let (x0, y0, x1, y1) = (x0 - 2.0, y0 - 3.0, x1 + 2.0, y1 + 3.0);
+    let (x0, y0, x1, y1) = (x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5);
     let mut picked: Vec<&PageLine> = lines
         .iter()
         .filter(|line| {
@@ -131,7 +131,7 @@ fn pick_lines<'a>(lines: &'a [PageLine], rect: [f32; 4]) -> Vec<&'a PageLine> {
             lx1 >= x0 && lx0 <= x1 && ly1 >= y0 && ly0 <= y1
         })
         .collect();
-    if picked.is_empty() && (x1 - x0) < 6.0 && (y1 - y0) < 6.0 {
+    if picked.is_empty() && (x1 - x0) < 3.0 && (y1 - y0) < 3.0 {
         let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
         if let Some(line) = lines.iter().min_by(|a, b| {
             let da = (a.bbox[0] + a.bbox[2] - 2.0 * cx).abs()
@@ -146,16 +146,54 @@ fn pick_lines<'a>(lines: &'a [PageLine], rect: [f32; 4]) -> Vec<&'a PageLine> {
     picked
 }
 
-fn select_text(lines: &[PageLine], rect: [f32; 4]) -> (String, usize) {
-    let picked = pick_lines(lines, rect);
+fn group_lines<'a>(picked: Vec<&'a PageLine>) -> Vec<Vec<&'a PageLine>> {
+    let mut groups: Vec<Vec<&PageLine>> = Vec::new();
+    for cell in picked {
+        let mid = (cell.bbox[1] + cell.bbox[3]) / 2.0;
+        let height = (cell.bbox[3] - cell.bbox[1]).max(1.0);
+        match groups.last_mut() {
+            Some(group) => {
+                let last = group[0];
+                let last_mid = (last.bbox[1] + last.bbox[3]) / 2.0;
+                let last_height = (last.bbox[3] - last.bbox[1]).max(1.0);
+                if (mid - last_mid).abs() <= last_height.max(height) * 0.6 {
+                    group.push(cell);
+                } else {
+                    groups.push(vec![cell]);
+                }
+            }
+            None => groups.push(vec![cell]),
+        }
+    }
+    groups
+}
+
+fn group_text(group: &[&PageLine]) -> String {
     let mut text = String::new();
-    for line in &picked {
+    let mut previous: Option<&PageLine> = None;
+    for cell in group {
+        if let Some(prev) = previous {
+            let height = (prev.bbox[3] - prev.bbox[1]).max(1.0);
+            if cell.bbox[0] - prev.bbox[2] > height * 0.18 && !text.ends_with(' ') {
+                text.push(' ');
+            }
+        }
+        text.push_str(&cell.text);
+        previous = Some(cell);
+    }
+    text
+}
+
+fn select_text(lines: &[PageLine], rect: [f32; 4]) -> (String, usize) {
+    let groups = group_lines(pick_lines(lines, rect));
+    let mut text = String::new();
+    for group in &groups {
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(&line.text);
+        text.push_str(&group_text(group));
     }
-    (text, picked.len())
+    (text, groups.len())
 }
 
 fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raster, String> {
@@ -167,21 +205,23 @@ fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raste
     let search = torcular_content::FontSearch::default();
     let _ = interpreter.run_annotations(document, page.object_id, &search);
     let (layout, list) = interpreter.finish_page();
-    let lines = layout
-        .build_item_text_page()
-        .lines
-        .into_iter()
-        .filter(|line| !line.text.trim().is_empty())
-        .map(|line| PageLine {
+    let mut cells: Vec<PageLine> = Vec::new();
+    for (bbox, glyph) in layout.bboxes.iter().zip(&layout.glyphs) {
+        let text = layout.text(glyph.text);
+        if text.is_empty() || text.chars().all(char::is_control) {
+            continue;
+        }
+        cells.push(PageLine {
             bbox: [
-                line.bbox.left as f32 / 1_000_000.0,
-                line.bbox.bottom as f32 / 1_000_000.0,
-                line.bbox.right as f32 / 1_000_000.0,
-                line.bbox.top as f32 / 1_000_000.0,
+                bbox.left as f32 / 1_000_000.0,
+                bbox.bottom as f32 / 1_000_000.0,
+                bbox.right as f32 / 1_000_000.0,
+                bbox.top as f32 / 1_000_000.0,
             ],
-            text: line.text,
-        })
-        .collect();
+            text,
+        });
+    }
+    let lines = cells;
     let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
     let pixmap = torcular_render::render(&list, &viewport).map_err(|error| error.to_string())?;
     let (width, height) = (pixmap.width(), pixmap.height());
@@ -342,15 +382,23 @@ impl Viewer {
                     return;
                 };
                 let rect = selection.rect();
-                let picked = pick_lines(&self.lines, rect);
+                let groups = group_lines(pick_lines(&self.lines, rect));
                 let mut text = String::new();
                 let mut rects = Vec::new();
-                for line in &picked {
+                for group in &groups {
                     if !text.is_empty() {
                         text.push('\n');
                     }
-                    text.push_str(&line.text);
-                    rects.push(line.bbox);
+                    text.push_str(&group_text(group));
+                    let mut bbox = group[0].bbox;
+                    for cell in group {
+                        bbox[0] = bbox[0].min(cell.bbox[0]);
+                        bbox[1] = bbox[1].min(cell.bbox[1]);
+                        bbox[2] = bbox[2].max(cell.bbox[2]);
+                        bbox[3] = bbox[3].max(cell.bbox[3]);
+                    }
+                    let pad = (bbox[3] - bbox[1]) * 0.18;
+                    rects.push([bbox[0], bbox[1] - pad, bbox[2], bbox[3] + pad]);
                 }
                 eprintln!(
                     "torcular-gui: selection {} line(s) {} chars",
