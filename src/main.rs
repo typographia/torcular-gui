@@ -50,6 +50,19 @@ struct InkStroke {
 }
 
 #[derive(Clone)]
+struct CaretMark {
+    page: u32,
+    rect: [f32; 4],
+}
+
+#[derive(Clone)]
+struct StampMark {
+    page: u32,
+    rect: [f32; 4],
+    text: String,
+}
+
+#[derive(Clone)]
 struct HighlightMark {
     page: u32,
     rects: Vec<[f32; 4]>,
@@ -58,6 +71,8 @@ struct HighlightMark {
 enum UndoStep {
     Stroke,
     Highlight,
+    Caret,
+    Stamp,
     Field {
         name: String,
         previous: Option<String>,
@@ -86,6 +101,8 @@ struct Raster {
 enum Mode {
     Select,
     Ink,
+    Caret,
+    Stamp,
 }
 
 #[derive(Clone)]
@@ -141,6 +158,8 @@ struct Viewer {
     selection: Option<Selection>,
     strokes: Vec<InkStroke>,
     highlights: Vec<HighlightMark>,
+    carets: Vec<CaretMark>,
+    stamps: Vec<StampMark>,
     undo: Vec<UndoStep>,
     draft: Option<Vec<(f32, f32)>>,
     status: Option<String>,
@@ -186,6 +205,8 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         selection: None,
         strokes: Vec::new(),
         highlights: Vec::new(),
+        carets: Vec::new(),
+        stamps: Vec::new(),
         undo: Vec::new(),
         draft: None,
         status: None,
@@ -550,6 +571,23 @@ impl Viewer {
                 self.selection = Some(Selection::new(anchor));
             }
             Mode::Ink => self.draft = Some(vec![point]),
+            Mode::Caret => {
+                self.carets.push(CaretMark {
+                    page: self.pages[self.page].index,
+                    rect: [point.0 - 5.0, point.1 - 8.0, point.0 + 5.0, point.1 + 8.0],
+                });
+                self.undo.push(UndoStep::Caret);
+                self.status = Some("caret placed, Save to write".to_string());
+            }
+            Mode::Stamp => {
+                self.stamps.push(StampMark {
+                    page: self.pages[self.page].index,
+                    rect: [point.0 - 60.0, point.1 - 20.0, point.0 + 60.0, point.1 + 20.0],
+                    text: "DRAFT".to_string(),
+                });
+                self.undo.push(UndoStep::Stamp);
+                self.status = Some("DRAFT stamp placed, Save to write".to_string());
+            }
         }
     }
 
@@ -578,6 +616,7 @@ impl Viewer {
                     }
                 }
             }
+            Mode::Caret | Mode::Stamp => {}
         }
     }
 
@@ -615,6 +654,7 @@ impl Viewer {
                 selection.text = text;
                 selection.rects = rects;
             }
+            Mode::Caret | Mode::Stamp => {}
             Mode::Ink => {
                 if let Some(draft) = self.draft.take() {
                     if draft.len() >= 2 {
@@ -762,7 +802,12 @@ impl Viewer {
     }
 
     fn save_annotations(&mut self, cx: &mut Context<Self>) {
-        if self.strokes.is_empty() && self.highlights.is_empty() && self.form_values.is_empty() {
+        if self.strokes.is_empty()
+            && self.highlights.is_empty()
+            && self.carets.is_empty()
+            && self.stamps.is_empty()
+            && self.form_values.is_empty()
+        {
             self.status = Some("nothing to save".to_string());
             cx.notify();
             return;
@@ -778,6 +823,8 @@ impl Viewer {
         let file = PdfFile::from_bytes(bytes);
         let strokes = self.strokes.clone();
         let highlights = self.highlights.clone();
+        let carets = self.carets.clone();
+        let stamps = self.stamps.clone();
         let output = self.edit_output_path();
         if let Some(parent) = output.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
@@ -819,6 +866,23 @@ impl Viewer {
                     contents: None,
                 };
                 torcular_write::annotation::create_highlight_annotation(document, &spec)?;
+            }
+            for mark in &carets {
+                let spec = torcular_write::annotation::CaretAnnotation {
+                    page: mark.page,
+                    rect: mark.rect,
+                    ..Default::default()
+                };
+                torcular_write::annotation::create_caret_annotation(document, &spec)?;
+            }
+            for mark in &stamps {
+                let spec = torcular_write::annotation::TextStampAnnotation {
+                    page: mark.page,
+                    rect: mark.rect,
+                    text: mark.text.clone(),
+                    ..Default::default()
+                };
+                torcular_write::annotation::create_text_stamp_annotation(document, &spec)?;
             }
             Ok(())
         });
@@ -891,6 +955,14 @@ impl Viewer {
             Some(UndoStep::Highlight) => {
                 self.highlights.pop();
                 self.status = Some("undid highlight".to_string());
+            }
+            Some(UndoStep::Caret) => {
+                self.carets.pop();
+                self.status = Some("undid caret".to_string());
+            }
+            Some(UndoStep::Stamp) => {
+                self.stamps.pop();
+                self.status = Some("undid stamp".to_string());
             }
             Some(UndoStep::Field { name, previous }) => match previous {
                 Some(value) => {
@@ -972,6 +1044,8 @@ impl Render for Viewer {
         let mode = match self.mode {
             Mode::Select => "select",
             Mode::Ink => "ink",
+            Mode::Caret => "caret",
+            Mode::Stamp => "stamp",
         };
         let mut status = if self.rendering {
             "rendering...".to_string()
@@ -1025,6 +1099,18 @@ impl Render for Viewer {
             .as_ref()
             .map(|selection| selection.rects.clone())
             .unwrap_or_default();
+        let caret_rects: Vec<[f32; 4]> = self
+            .carets
+            .iter()
+            .filter(|mark| mark.page == page_number)
+            .map(|mark| mark.rect)
+            .collect();
+        let stamp_overlays: Vec<([f32; 4], String)> = self
+            .stamps
+            .iter()
+            .filter(|mark| mark.page == page_number)
+            .map(|mark| (mark.rect, mark.text.clone()))
+            .collect();
         let highlight_rects: Vec<[f32; 4]> = self
             .highlights
             .iter()
@@ -1132,6 +1218,14 @@ impl Render for Viewer {
                         this.highlight_selection(cx);
                     })),
                 )
+                .child(button("caret", "Caret").on_click(cx.listener(|this, _, _, cx| {
+                    this.mode = Mode::Caret;
+                    cx.notify();
+                })))
+                .child(button("stamp", "Stamp").on_click(cx.listener(|this, _, _, cx| {
+                    this.mode = Mode::Stamp;
+                    cx.notify();
+                })))
                 .child(
                     button("copy", "Copy").on_click(cx.listener(|this, _, _, cx| {
                         this.copy_selection(cx);
@@ -1267,6 +1361,24 @@ impl Render for Viewer {
                                                 window.paint_path(path, rgb(0xd04040));
                                             }
                                         }
+                                        for rect in &caret_rects {
+                                            let (x0, y0) = map(rect[0], rect[1]);
+                                            let (x1, y1) = map(rect[2], rect[3]);
+                                            let top = y0.min(y1);
+                                            let height = (y1 - y0).abs().max(1.0);
+                                            let x = (x0 + x1) / 2.0;
+                                            window.paint_quad(quad(
+                                                Bounds {
+                                                    origin: point(px(x - 0.75), px(top)),
+                                                    size: size(px(1.5), px(height)),
+                                                },
+                                                px(0.0),
+                                                rgb(0xd04040),
+                                                px(0.0),
+                                                gpui::transparent_black(),
+                                                Default::default(),
+                                            ));
+                                        }
                                     }
 
                                     let down = paint_entity.clone();
@@ -1348,6 +1460,33 @@ impl Render for Viewer {
                             .left_0()
                             .size_full(),
                         )
+                        .children(stamp_overlays.into_iter().map(|(rect, text)| {
+                            let mut top_left = tiny_skia::Point::from_xy(rect[0], rect[3]);
+                            let mut bottom_right = tiny_skia::Point::from_xy(rect[2], rect[1]);
+                            if let Some(transform) = transform {
+                                transform.map_point(&mut top_left);
+                                transform.map_point(&mut bottom_right);
+                            }
+                            let x = top_left.x.min(bottom_right.x);
+                            let y = top_left.y.min(bottom_right.y);
+                            let width = (bottom_right.x - top_left.x).abs().max(1.0);
+                            let height = (bottom_right.y - top_left.y).abs().max(1.0);
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(width))
+                                .h(px(height))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(rgb(0xd02020))
+                                .text_color(rgb(0xd02020))
+                                .text_size(px((height * 0.42).clamp(8.0, 28.0)))
+                                .child(SharedString::from(text))
+                        }))
                         .children(field_overlays.into_iter().map(
                             |(x, y, box_width, box_height, text, active, sibling)| {
                                 let font = (box_height * 0.55).clamp(10.0, 22.0);

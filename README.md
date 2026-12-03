@@ -35,6 +35,9 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 - Links: clicking a /Link annotation jumps to its internal page or opens the
   URI with the platform handler; unsupported targets are reported in the
   status bar.
+- Caret mode places a /Caret mark at the click (drawn as a thin red bar);
+  Stamp mode places a DRAFT /Stamp whose appearance is a bordered Helvetica
+  label.  Both are saved with the document and undone with Ctrl+Z.
 - Forms: click a text field and type.  The field shows a yellow overlay with
   the live value while it is being edited; Enter commits and saves.  Clearing
   the text (Backspace over the whole value) and committing removes /V from the
