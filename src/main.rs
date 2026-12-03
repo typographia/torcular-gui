@@ -25,6 +25,19 @@ struct PageLine {
 }
 
 #[derive(Clone)]
+struct CachedPage {
+    page: u32,
+    dpi: f32,
+    image: Arc<RenderImage>,
+    shown_width: f32,
+    shown_height: f32,
+    lines: Vec<PageLine>,
+    widgets: Vec<FormWidget>,
+    links: Vec<LinkBox>,
+    transform: tiny_skia::Transform,
+}
+
+#[derive(Clone)]
 struct LinkBox {
     rect: [f32; 4],
     target: LinkTarget,
@@ -116,6 +129,7 @@ struct Viewer {
     lines: Vec<PageLine>,
     widgets: Vec<FormWidget>,
     links: Vec<LinkBox>,
+    cache: Vec<CachedPage>,
     form_values: Vec<(String, String)>,
     editing: Option<usize>,
     edit_buffer: String,
@@ -160,6 +174,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         lines: Vec::new(),
         widgets: Vec::new(),
         links: Vec::new(),
+        cache: Vec::new(),
         form_values: Vec::new(),
         editing: None,
         edit_buffer: String::new(),
@@ -409,14 +424,44 @@ impl Viewer {
                 return;
             }
         };
-        self.image = Some(Arc::new(RenderImage::new(vec![Frame::new(buffer)])));
-        self.shown_width = raster.width as f32;
-        self.shown_height = raster.height as f32;
-        self.lines = raster.lines;
-        self.widgets = raster.widgets;
-        self.links = raster.links;
-        self.transform = Some(raster.transform);
+        let cached = CachedPage {
+            page: self.pages[self.page].index,
+            dpi: self.dpi,
+            image: Arc::new(RenderImage::new(vec![Frame::new(buffer)])),
+            shown_width: raster.width as f32,
+            shown_height: raster.height as f32,
+            lines: raster.lines,
+            widgets: raster.widgets,
+            links: raster.links,
+            transform: raster.transform,
+        };
+        self.apply_cached(cached.clone());
+        self.cache.retain(|entry| {
+            entry.page != cached.page || (entry.dpi - cached.dpi).abs() > f32::EPSILON
+        });
+        self.cache.push(cached);
+        while self.cache.len() > 3 {
+            self.cache.remove(0);
+        }
+    }
+
+    fn apply_cached(&mut self, cached: CachedPage) {
+        self.image = Some(cached.image);
+        self.shown_width = cached.shown_width;
+        self.shown_height = cached.shown_height;
+        self.lines = cached.lines;
+        self.widgets = cached.widgets;
+        self.links = cached.links;
+        self.transform = Some(cached.transform);
         self.error = None;
+    }
+
+    fn cached_page(&self, page: u32, dpi: f32) -> Option<CachedPage> {
+        self.cache
+            .iter()
+            .rev()
+            .find(|entry| entry.page == page && (entry.dpi - dpi).abs() < 0.01)
+            .cloned()
     }
 
     fn request_render(&mut self, cx: &mut Context<Self>) {
@@ -427,6 +472,17 @@ impl Viewer {
         let Some(page) = self.pages.get(self.page).cloned() else {
             return;
         };
+        if let Some(cached) = self.cached_page(page.index, self.dpi) {
+            eprintln!(
+                "torcular-gui: page {} at {:.0} dpi from cache",
+                page.index, self.dpi
+            );
+            self.apply_cached(cached);
+            self.rendering = false;
+            self.pending = false;
+            cx.notify();
+            return;
+        }
         self.rendering = true;
         self.pending = false;
         self.error = None;
@@ -461,6 +517,10 @@ impl Viewer {
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         let next = (self.page as isize + delta).clamp(0, self.pages.len() as isize - 1) as usize;
         if next != self.page {
+            if self.editing.is_some() {
+                self.commit_edit();
+                self.save_annotations(cx);
+            }
             self.page = next;
             self.selection = None;
             self.draft = None;
@@ -867,6 +927,8 @@ impl Viewer {
             match keystroke.key.as_str() {
                 "pagedown" | "right" => self.step(1, cx),
                 "pageup" | "left" => self.step(-1, cx),
+                "home" => self.step(-(self.page as isize), cx),
+                "end" => self.step((self.pages.len() - 1 - self.page) as isize, cx),
                 "tab" => self.edit_next_field(1, cx),
                 _ => {}
             }
