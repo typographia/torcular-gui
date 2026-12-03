@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, MouseButton, MouseDownEvent,
+    App, Application, Bounds, ClipboardItem, Context, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage, SharedString, Window,
     WindowBounds, WindowOptions, canvas, div, img, point, prelude::*, px, quad, rgb, size,
 };
@@ -21,11 +21,20 @@ struct PageLine {
     text: String,
 }
 
+#[derive(Clone)]
+struct FormWidget {
+    name: String,
+    rect: [f32; 4],
+    read_only: bool,
+    value: String,
+}
+
 struct Raster {
     rgba: Vec<u8>,
     width: u32,
     height: u32,
     lines: Vec<PageLine>,
+    widgets: Vec<FormWidget>,
     transform: tiny_skia::Transform,
 }
 
@@ -74,6 +83,10 @@ struct Viewer {
     shown_width: f32,
     shown_height: f32,
     lines: Vec<PageLine>,
+    widgets: Vec<FormWidget>,
+    form_values: Vec<(String, String)>,
+    editing: Option<usize>,
+    edit_buffer: String,
     transform: Option<tiny_skia::Transform>,
     rendering: bool,
     pending: bool,
@@ -108,6 +121,10 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         shown_width: 1.0,
         shown_height: 1.0,
         lines: Vec::new(),
+        widgets: Vec::new(),
+        form_values: Vec::new(),
+        editing: None,
+        edit_buffer: String::new(),
         transform: None,
         rendering: false,
         pending: false,
@@ -242,11 +259,38 @@ fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raste
             ]);
         }
     }
+    let widgets = torcular_write::annotation::page_widgets(document, page.index, page.object_id)
+        .into_iter()
+        .filter_map(|widget| {
+            let name = widget.name.clone()?;
+            if widget.hidden {
+                return None;
+            }
+            let rect = widget.rect?;
+            let value = match &widget.value {
+                torcular_write::annotation::FieldValueKind::Text(text) => text.clone(),
+                torcular_write::annotation::FieldValueKind::Empty => String::new(),
+                _ => String::new(),
+            };
+            Some(FormWidget {
+                name,
+                rect: [
+                    rect[0] as f32,
+                    rect[1] as f32,
+                    rect[2] as f32,
+                    rect[3] as f32,
+                ],
+                read_only: widget.read_only,
+                value,
+            })
+        })
+        .collect();
     Ok(Raster {
         rgba,
         width,
         height,
         lines,
+        widgets,
         transform: viewport.transform(),
     })
 }
@@ -277,6 +321,7 @@ impl Viewer {
         self.shown_width = raster.width as f32;
         self.shown_height = raster.height as f32;
         self.lines = raster.lines;
+        self.widgets = raster.widgets;
         self.transform = Some(raster.transform);
         self.error = None;
     }
@@ -420,6 +465,37 @@ impl Viewer {
         }
     }
 
+    fn hit_widget(&self, point: (f32, f32)) -> Option<usize> {
+        self.widgets.iter().position(|widget| {
+            !widget.read_only
+                && point.0 >= widget.rect[0]
+                && point.0 <= widget.rect[2]
+                && point.1 >= widget.rect[1]
+                && point.1 <= widget.rect[3]
+        })
+    }
+
+    fn commit_edit(&mut self) {
+        let Some(index) = self.editing.take() else {
+            return;
+        };
+        let value = std::mem::take(&mut self.edit_buffer);
+        let name = match self.widgets.get(index) {
+            Some(widget) => widget.name.clone(),
+            None => return,
+        };
+        if let Some(existing) = self
+            .form_values
+            .iter_mut()
+            .find(|(slot, _)| slot == &name)
+        {
+            existing.1 = value.clone();
+        } else {
+            self.form_values.push((name.clone(), value.clone()));
+        }
+        self.status = Some(format!("field {name} = {value:?}"));
+    }
+
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
         if let Some(selection) = &self.selection {
             if !selection.text.is_empty() {
@@ -431,7 +507,7 @@ impl Viewer {
     }
 
     fn save_annotations(&mut self, cx: &mut Context<Self>) {
-        if self.strokes.is_empty() {
+        if self.strokes.is_empty() && self.form_values.is_empty() {
             self.status = Some("nothing to save".to_string());
             cx.notify();
             return;
@@ -448,7 +524,11 @@ impl Viewer {
         let strokes = self.strokes.clone();
         let page_index = self.pages[self.page].index;
         let output = format!("{}.edited.pdf", self.path);
+        let fields = self.form_values.clone();
         let result = torcular_write::annotation::write_with_edit(&file, false, |document| {
+            for (name, value) in &fields {
+                torcular_write::formfill::fill_text_field(document, name, value)?;
+            }
             for stroke in &strokes {
                 let mut x0 = f32::MAX;
                 let mut y0 = f32::MAX;
@@ -537,6 +617,8 @@ impl Render for Viewer {
         let paint_entity = entity.clone();
         let last_click = self.last_click;
         let transform = self.transform;
+        let widgets = self.widgets.clone();
+        let editing = self.editing;
         div()
             .flex()
             .flex_col()
@@ -646,6 +728,36 @@ impl Render for Viewer {
                                                     Default::default(),
                                                 ));
                                             }
+                                            for (index, widget) in widgets.iter().enumerate() {
+                                                let (ax, ay) = map(widget.rect[0], widget.rect[3]);
+                                                let (bx, by) = map(widget.rect[2], widget.rect[1]);
+                                                let active = editing == Some(index);
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(
+                                                            px(ax.min(bx)),
+                                                            px(ay.min(by)),
+                                                        ),
+                                                        size: size(
+                                                            px((bx - ax).abs().max(1.0)),
+                                                            px((by - ay).abs().max(1.0)),
+                                                        ),
+                                                    },
+                                                    px(0.0),
+                                                    if active {
+                                                        gpui::yellow().opacity(0.25)
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    },
+                                                    px(1.0),
+                                                    if active {
+                                                        rgb(0xffd030)
+                                                    } else {
+                                                        rgb(0xffa500)
+                                                    },
+                                                    Default::default(),
+                                                ));
+                                            }
                                             for line in &ink_lines {
                                                 if line.len() < 2 {
                                                     continue;
@@ -674,6 +786,28 @@ impl Render for Viewer {
                                             let local = (f32::from(event.position.x), f32::from(event.position.y));
                                             down.update(cx, |view, cx| {
                                                 let pt = view.to_points(local, (f32::from(bounds.origin.x), f32::from(bounds.origin.y)));
+                                                if view.mode == Mode::Select {
+                                                    if let Some(index) = view.hit_widget(pt) {
+                                                        view.editing = Some(index);
+                                                        view.edit_buffer = view
+                                                            .form_values
+                                                            .iter()
+                                                            .find(|(name, _)| {
+                                                                name == &view.widgets[index].name
+                                                            })
+                                                            .map(|(_, value)| value.clone())
+                                                            .unwrap_or_else(|| {
+                                                                view.widgets[index].value.clone()
+                                                            });
+                                                        view.status = Some(format!(
+                                                            "edit {}: {}",
+                                                            view.widgets[index].name,
+                                                            view.edit_buffer
+                                                        ));
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                }
                                                 view.begin_drag(pt);
                                                 cx.notify();
                                             });
@@ -700,6 +834,59 @@ impl Render for Viewer {
                                                 cx.notify();
                                             });
                                         });
+                                        let keys = paint_entity.clone();
+                                        window.on_key_event(
+                                            move |event: &KeyDownEvent, _, _, cx| {
+                                                keys.update(cx, |view, cx| {
+                                                    if view.editing.is_none() {
+                                                        return;
+                                                    }
+                                                    let keystroke = &event.keystroke;
+                                                    match keystroke.key.as_str() {
+                                                        "escape" => {
+                                                            view.editing = None;
+                                                            view.edit_buffer.clear();
+                                                            view.status = Some(
+                                                                "edit cancelled".to_string(),
+                                                            );
+                                                        }
+                                                        "enter" | "return" => {
+                                                            view.commit_edit();
+                                                        }
+                                                        "backspace" => {
+                                                            view.edit_buffer.pop();
+                                                            view.status = Some(format!(
+                                                                "edit: {}",
+                                                                view.edit_buffer
+                                                            ));
+                                                        }
+                                                        _ => {
+                                                            if keystroke.modifiers.control
+                                                                || keystroke.modifiers.platform
+                                                            {
+                                                                return;
+                                                            }
+                                                            if let Some(text) = &keystroke.key_char
+                                                            {
+                                                                if !text.is_empty()
+                                                                    && !text
+                                                                        .chars()
+                                                                        .any(char::is_control)
+                                                                {
+                                                                    view.edit_buffer
+                                                                        .push_str(text);
+                                                                    view.status = Some(format!(
+                                                                        "edit: {}",
+                                                                        view.edit_buffer
+                                                                    ));
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        );
                                     },
                                 )
                                 .absolute()
@@ -786,12 +973,13 @@ fn main() {
             })
             .unwrap();
         println!(
-            "torcular-gui selftest: page {}/{} {}x{} {} line(s)",
+            "torcular-gui selftest: page {}/{} {}x{} {} glyph(s) {} widget(s)",
             viewer.page + 1,
             viewer.pages.len(),
             raster.width,
             raster.height,
-            raster.lines.len()
+            raster.lines.len(),
+            raster.widgets.len()
         );
         return;
     }
