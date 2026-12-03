@@ -29,6 +29,12 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 - Ink: drag to draw; strokes are written as Ink annotations on Save.
 - Forms: click a text field and type.  The field shows a yellow overlay with
   the live value while it is being edited; Enter commits and saves.
+- Keyboard: Enter commits (and saves), Esc cancels, Tab commits and moves to
+  the next field, PageUp/PageDown page, Ctrl+S saves, Ctrl+C copies the
+  selection, Ctrl+Z undoes the last field commit or ink stroke.
+- Boxes that belong to the same AcroForm field are highlighted together while
+  editing and the status bar shows `box 1/2`.  PDF keeps one /V per field,
+  so every widget of that field shows the same value after a commit.
 - Save (or Enter) writes the edited document to
   `$XDG_DATA_HOME/torcular/edits/<filename>.edited.pdf` (default
   `~/.local/share/...`); the status bar prints the path.

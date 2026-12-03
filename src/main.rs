@@ -25,6 +25,20 @@ struct PageLine {
 }
 
 #[derive(Clone)]
+struct InkStroke {
+    page: u32,
+    points: Vec<(f32, f32)>,
+}
+
+enum UndoStep {
+    Stroke,
+    Field {
+        name: String,
+        previous: Option<String>,
+    },
+}
+
+#[derive(Clone)]
 struct FormWidget {
     name: String,
     rect: [f32; 4],
@@ -96,7 +110,8 @@ struct Viewer {
     error: Option<String>,
     mode: Mode,
     selection: Option<Selection>,
-    strokes: Vec<Vec<(f32, f32)>>,
+    strokes: Vec<InkStroke>,
+    undo: Vec<UndoStep>,
     draft: Option<Vec<(f32, f32)>>,
     status: Option<String>,
     last_click: Option<(f32, f32)>,
@@ -138,6 +153,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         mode: Mode::Select,
         selection: None,
         strokes: Vec::new(),
+        undo: Vec::new(),
         draft: None,
         status: None,
         last_click: None,
@@ -371,7 +387,6 @@ impl Viewer {
         if next != self.page {
             self.page = next;
             self.selection = None;
-            self.strokes.clear();
             self.draft = None;
             self.request_render(cx);
             cx.notify();
@@ -459,7 +474,11 @@ impl Viewer {
                 if let Some(draft) = self.draft.take() {
                     if draft.len() >= 2 {
                         eprintln!("torcular-gui: ink stroke {} points", draft.len());
-                        self.strokes.push(draft);
+                        self.strokes.push(InkStroke {
+                            page: self.pages[self.page].index,
+                            points: draft,
+                        });
+                        self.undo.push(UndoStep::Stroke);
                     }
                 }
             }
@@ -485,12 +504,32 @@ impl Viewer {
             Some(widget) => widget.name.clone(),
             None => return,
         };
+        let previous = self
+            .form_values
+            .iter()
+            .find(|(slot, _)| slot == &name)
+            .map(|(_, value)| value.clone());
         if let Some(existing) = self.form_values.iter_mut().find(|(slot, _)| slot == &name) {
             existing.1 = value.clone();
         } else {
             self.form_values.push((name.clone(), value.clone()));
         }
-        self.status = Some(format!("field {name} = {value:?}"));
+        self.undo.push(UndoStep::Field {
+            name: name.clone(),
+            previous,
+        });
+        let shared = self
+            .widgets
+            .iter()
+            .filter(|widget| widget.name == name)
+            .count();
+        if shared > 1 {
+            self.status = Some(format!(
+                "field {name} = {value:?} (all {shared} boxes share /V)"
+            ));
+        } else {
+            self.status = Some(format!("field {name} = {value:?}"));
+        }
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
@@ -535,7 +574,6 @@ impl Viewer {
         };
         let file = PdfFile::from_bytes(bytes);
         let strokes = self.strokes.clone();
-        let page_index = self.pages[self.page].index;
         let output = self.edit_output_path();
         if let Some(parent) = output.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
@@ -557,16 +595,16 @@ impl Viewer {
                 let mut y0 = f32::MAX;
                 let mut x1 = f32::MIN;
                 let mut y1 = f32::MIN;
-                for (x, y) in stroke {
+                for (x, y) in &stroke.points {
                     x0 = x0.min(*x);
                     y0 = y0.min(*y);
                     x1 = x1.max(*x);
                     y1 = y1.max(*y);
                 }
                 let spec = torcular_write::annotation::InkAnnotation {
-                    page: page_index,
+                    page: stroke.page,
                     rect: [x0 - 4.0, y0 - 4.0, x1 + 4.0, y1 + 4.0],
-                    strokes: vec![stroke.iter().map(|(x, y)| [*x, *y]).collect()],
+                    strokes: vec![stroke.points.iter().map(|(x, y)| [*x, *y]).collect()],
                     ..Default::default()
                 };
                 torcular_write::annotation::create_ink_annotation(document, &spec)?;
@@ -588,11 +626,97 @@ impl Viewer {
 }
 
 impl Viewer {
-    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if self.editing.is_none() {
+    fn start_edit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(widget) = self.widgets.get(index).cloned() else {
+            return;
+        };
+        self.editing = Some(index);
+        self.edit_buffer = self
+            .form_values
+            .iter()
+            .find(|(name, _)| name == &widget.name)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| widget.value.clone());
+        let shared = self
+            .widgets
+            .iter()
+            .filter(|other| other.name == widget.name)
+            .count();
+        self.status = Some(format!(
+            "edit {} (box {}/{}): {}",
+            widget.name,
+            index + 1,
+            shared,
+            self.edit_buffer
+        ));
+        cx.notify();
+    }
+
+    fn edit_next_field(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self.widgets.len();
+        if count == 0 {
             return;
         }
+        let mut index = match self.editing {
+            Some(current) => current as isize + delta,
+            None => 0,
+        };
+        for _ in 0..count {
+            let wrapped = index.rem_euclid(count as isize) as usize;
+            if !self.widgets[wrapped].read_only {
+                self.start_edit(wrapped, cx);
+                return;
+            }
+            index += delta;
+        }
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        match self.undo.pop() {
+            Some(UndoStep::Stroke) => {
+                self.strokes.pop();
+                self.status = Some("undid ink stroke".to_string());
+            }
+            Some(UndoStep::Field { name, previous }) => match previous {
+                Some(value) => {
+                    if let Some(slot) = self.form_values.iter_mut().find(|(slot, _)| slot == &name)
+                    {
+                        slot.1 = value.clone();
+                    } else {
+                        self.form_values.push((name.clone(), value.clone()));
+                    }
+                    self.status = Some(format!("undid {name} = {value:?}"));
+                }
+                None => {
+                    self.form_values.retain(|(slot, _)| slot != &name);
+                    self.status = Some(format!("reverted {name}"));
+                }
+            },
+            None => self.status = Some("nothing to undo".to_string()),
+        }
+        cx.notify();
+    }
+
+    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        if keystroke.modifiers.control || keystroke.modifiers.platform {
+            match keystroke.key.as_str() {
+                "s" => self.save_annotations(cx),
+                "z" => self.undo(cx),
+                "c" => self.copy_selection(cx),
+                _ => {}
+            }
+            return;
+        }
+        if self.editing.is_none() {
+            match keystroke.key.as_str() {
+                "pagedown" | "right" => self.step(1, cx),
+                "pageup" | "left" => self.step(-1, cx),
+                "tab" => self.edit_next_field(1, cx),
+                _ => {}
+            }
+            return;
+        }
         match keystroke.key.as_str() {
             "escape" => {
                 self.editing = None;
@@ -607,10 +731,12 @@ impl Viewer {
                 self.edit_buffer.pop();
                 self.status = Some(format!("edit: {}", self.edit_buffer));
             }
+            "tab" => {
+                self.commit_edit();
+                self.save_annotations(cx);
+                self.edit_next_field(1, cx);
+            }
             _ => {
-                if keystroke.modifiers.control || keystroke.modifiers.platform {
-                    return;
-                }
                 if let Some(text) = &keystroke.key_char {
                     if !text.is_empty() && !text.chars().any(char::is_control) {
                         self.edit_buffer.push_str(text);
@@ -682,7 +808,12 @@ impl Render for Viewer {
             .as_ref()
             .map(|selection| selection.rects.clone())
             .unwrap_or_default();
-        let mut ink_lines: Vec<Vec<(f32, f32)>> = self.strokes.clone();
+        let mut ink_lines: Vec<Vec<(f32, f32)>> = self
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.page == page_number)
+            .map(|stroke| stroke.points.clone())
+            .collect();
         if let Some(draft) = &self.draft {
             ink_lines.push(draft.clone());
         }
@@ -692,8 +823,11 @@ impl Render for Viewer {
         let transform = self.transform;
         let widgets = self.widgets.clone();
         let editing = self.editing;
+        let editing_name = editing
+            .and_then(|index| widgets.get(index))
+            .map(|widget| widget.name.clone());
         let focus_handle = self.focus_handle.clone();
-        let field_overlays: Vec<(f32, f32, f32, f32, String, bool)> = widgets
+        let field_overlays: Vec<(f32, f32, f32, f32, String, bool, bool)> = widgets
             .iter()
             .enumerate()
             .filter(|(_, widget)| !widget.read_only)
@@ -717,7 +851,8 @@ impl Render for Viewer {
                 let y = top_left.y.min(bottom_right.y);
                 let box_width = (bottom_right.x - top_left.x).abs().max(1.0);
                 let box_height = (bottom_right.y - top_left.y).abs().max(1.0);
-                Some((x, y, box_width, box_height, text, active))
+                let sibling = !active && editing_name.as_deref() == Some(widget.name.as_str());
+                Some((x, y, box_width, box_height, text, active, sibling))
             })
             .collect();
         let mut root = div()
@@ -788,218 +923,216 @@ impl Render for Viewer {
                 .overflow_scroll()
                 .p_2()
                 .child(
-                div()
-                    .relative()
-                    .w(px(width))
-                    .h(px(height))
-                    .children(self.image.as_ref().map(|image| {
-                        img(Arc::clone(image))
-                            .flex_none()
-                            .object_fit(ObjectFit::Fill)
+                    div()
+                        .relative()
+                        .w(px(width))
+                        .h(px(height))
+                        .children(self.image.as_ref().map(|image| {
+                            img(Arc::clone(image))
+                                .flex_none()
+                                .object_fit(ObjectFit::Fill)
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(px(width))
+                                .h(px(height))
+                        }))
+                        .child(
+                            canvas(
+                                |bounds, _, _| bounds,
+                                move |bounds, _, window, _cx| {
+                                    let ox = f32::from(bounds.origin.x);
+                                    let oy = f32::from(bounds.origin.y);
+                                    if let Some(t) = transform {
+                                        let map = |x: f32, y: f32| {
+                                            let mut p = tiny_skia::Point::from_xy(x, y);
+                                            t.map_point(&mut p);
+                                            (ox + p.x, oy + p.y)
+                                        };
+                                        if let Some(click) = last_click {
+                                            let (mx, my) = map(click.0, click.1);
+                                            window.paint_quad(quad(
+                                                Bounds {
+                                                    origin: point(px(mx - 4.0), px(my - 4.0)),
+                                                    size: size(px(8.0), px(8.0)),
+                                                },
+                                                px(4.0),
+                                                rgb(0x30ff30),
+                                                px(0.0),
+                                                gpui::transparent_black(),
+                                                Default::default(),
+                                            ));
+                                        }
+                                        for rect in &selection_rects {
+                                            let (ax, ay) = map(rect[0], rect[3]);
+                                            let (bx, by) = map(rect[2], rect[1]);
+                                            window.paint_quad(quad(
+                                                Bounds {
+                                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
+                                                    size: size(
+                                                        px((bx - ax).abs().max(1.0)),
+                                                        px((by - ay).abs().max(1.0)),
+                                                    ),
+                                                },
+                                                px(2.0),
+                                                gpui::blue().opacity(0.25),
+                                                px(0.0),
+                                                gpui::transparent_black(),
+                                                Default::default(),
+                                            ));
+                                        }
+                                        for (index, widget) in widgets.iter().enumerate() {
+                                            let (ax, ay) = map(widget.rect[0], widget.rect[3]);
+                                            let (bx, by) = map(widget.rect[2], widget.rect[1]);
+                                            let active = editing == Some(index);
+                                            window.paint_quad(quad(
+                                                Bounds {
+                                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
+                                                    size: size(
+                                                        px((bx - ax).abs().max(1.0)),
+                                                        px((by - ay).abs().max(1.0)),
+                                                    ),
+                                                },
+                                                px(0.0),
+                                                if active {
+                                                    gpui::yellow().opacity(0.25)
+                                                } else {
+                                                    gpui::transparent_black()
+                                                },
+                                                px(1.0),
+                                                if active { rgb(0xffd030) } else { rgb(0xffa500) },
+                                                Default::default(),
+                                            ));
+                                        }
+                                        for line in &ink_lines {
+                                            if line.len() < 2 {
+                                                continue;
+                                            }
+                                            let mut builder = gpui::PathBuilder::stroke(px(2.0));
+                                            for (index, cell) in line.iter().enumerate() {
+                                                let (x, y) = map(cell.0, cell.1);
+                                                if index == 0 {
+                                                    builder.move_to(point(px(x), px(y)));
+                                                } else {
+                                                    builder.line_to(point(px(x), px(y)));
+                                                }
+                                            }
+                                            if let Ok(path) = builder.build() {
+                                                window.paint_path(path, rgb(0xd04040));
+                                            }
+                                        }
+                                    }
+
+                                    let down = paint_entity.clone();
+                                    window.on_mouse_event(
+                                        move |event: &MouseDownEvent, _, window, cx| {
+                                            if event.button != MouseButton::Left {
+                                                return;
+                                            }
+                                            let local = (
+                                                f32::from(event.position.x),
+                                                f32::from(event.position.y),
+                                            );
+                                            window.activate_window();
+                                            x11_focus::activate();
+                                            down.update(cx, |view, cx| {
+                                                if let Some(handle) = &view.focus_handle {
+                                                    window.focus(handle);
+                                                }
+                                                let pt = view.to_points(
+                                                    local,
+                                                    (
+                                                        f32::from(bounds.origin.x),
+                                                        f32::from(bounds.origin.y),
+                                                    ),
+                                                );
+                                                if view.mode == Mode::Select {
+                                                    if let Some(index) = view.hit_widget(pt) {
+                                                        view.start_edit(index, cx);
+                                                        return;
+                                                    }
+                                                }
+                                                view.begin_drag(pt);
+                                                cx.notify();
+                                            });
+                                        },
+                                    );
+                                    let drag = paint_entity.clone();
+                                    window.on_mouse_event(
+                                        move |event: &MouseMoveEvent, _, _, cx| {
+                                            if event.pressed_button != Some(MouseButton::Left) {
+                                                return;
+                                            }
+                                            let local = (
+                                                f32::from(event.position.x),
+                                                f32::from(event.position.y),
+                                            );
+                                            drag.update(cx, |view, cx| {
+                                                if view.selection.is_none() && view.draft.is_none()
+                                                {
+                                                    return;
+                                                }
+                                                let pt = view.to_points(
+                                                    local,
+                                                    (
+                                                        f32::from(bounds.origin.x),
+                                                        f32::from(bounds.origin.y),
+                                                    ),
+                                                );
+                                                view.drag_to(pt);
+                                                cx.notify();
+                                            });
+                                        },
+                                    );
+                                    let up = paint_entity.clone();
+                                    window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
+                                        up.update(cx, |view, cx| {
+                                            view.end_drag();
+                                            cx.notify();
+                                        });
+                                    });
+                                },
+                            )
                             .absolute()
                             .top_0()
                             .left_0()
-                            .w(px(width))
-                            .h(px(height))
-                    }))
-                    .child(
-                        canvas(
-                            |bounds, _, _| bounds,
-                            move |bounds, _, window, _cx| {
-                                let ox = f32::from(bounds.origin.x);
-                                let oy = f32::from(bounds.origin.y);
-                                if let Some(t) = transform {
-                                    let map = |x: f32, y: f32| {
-                                        let mut p = tiny_skia::Point::from_xy(x, y);
-                                        t.map_point(&mut p);
-                                        (ox + p.x, oy + p.y)
-                                    };
-                                    if let Some(click) = last_click {
-                                        let (mx, my) = map(click.0, click.1);
-                                        window.paint_quad(quad(
-                                            Bounds {
-                                                origin: point(px(mx - 4.0), px(my - 4.0)),
-                                                size: size(px(8.0), px(8.0)),
-                                            },
-                                            px(4.0),
-                                            rgb(0x30ff30),
-                                            px(0.0),
-                                            gpui::transparent_black(),
-                                            Default::default(),
-                                        ));
-                                    }
-                                    for rect in &selection_rects {
-                                        let (ax, ay) = map(rect[0], rect[3]);
-                                        let (bx, by) = map(rect[2], rect[1]);
-                                        window.paint_quad(quad(
-                                            Bounds {
-                                                origin: point(px(ax.min(bx)), px(ay.min(by))),
-                                                size: size(
-                                                    px((bx - ax).abs().max(1.0)),
-                                                    px((by - ay).abs().max(1.0)),
-                                                ),
-                                            },
-                                            px(2.0),
-                                            gpui::blue().opacity(0.25),
-                                            px(0.0),
-                                            gpui::transparent_black(),
-                                            Default::default(),
-                                        ));
-                                    }
-                                    for (index, widget) in widgets.iter().enumerate() {
-                                        let (ax, ay) = map(widget.rect[0], widget.rect[3]);
-                                        let (bx, by) = map(widget.rect[2], widget.rect[1]);
-                                        let active = editing == Some(index);
-                                        window.paint_quad(quad(
-                                            Bounds {
-                                                origin: point(px(ax.min(bx)), px(ay.min(by))),
-                                                size: size(
-                                                    px((bx - ax).abs().max(1.0)),
-                                                    px((by - ay).abs().max(1.0)),
-                                                ),
-                                            },
-                                            px(0.0),
-                                            if active {
-                                                gpui::yellow().opacity(0.25)
-                                            } else {
-                                                gpui::transparent_black()
-                                            },
-                                            px(1.0),
-                                            if active { rgb(0xffd030) } else { rgb(0xffa500) },
-                                            Default::default(),
-                                        ));
-                                    }
-                                    for line in &ink_lines {
-                                        if line.len() < 2 {
-                                            continue;
-                                        }
-                                        let mut builder = gpui::PathBuilder::stroke(px(2.0));
-                                        for (index, cell) in line.iter().enumerate() {
-                                            let (x, y) = map(cell.0, cell.1);
-                                            if index == 0 {
-                                                builder.move_to(point(px(x), px(y)));
-                                            } else {
-                                                builder.line_to(point(px(x), px(y)));
-                                            }
-                                        }
-                                        if let Ok(path) = builder.build() {
-                                            window.paint_path(path, rgb(0xd04040));
-                                        }
-                                    }
-                                }
-
-                                let down = paint_entity.clone();
-                                window.on_mouse_event(
-                                    move |event: &MouseDownEvent, _, window, cx| {
-                                        if event.button != MouseButton::Left {
-                                            return;
-                                        }
-                                        let local = (
-                                            f32::from(event.position.x),
-                                            f32::from(event.position.y),
-                                        );
-                                        window.activate_window();
-                                        x11_focus::activate();
-                                        down.update(cx, |view, cx| {
-                                            if let Some(handle) = &view.focus_handle {
-                                                window.focus(handle);
-                                            }
-                                            let pt = view.to_points(
-                                                local,
-                                                (
-                                                    f32::from(bounds.origin.x),
-                                                    f32::from(bounds.origin.y),
-                                                ),
-                                            );
-                                            if view.mode == Mode::Select {
-                                                if let Some(index) = view.hit_widget(pt) {
-                                                    view.editing = Some(index);
-                                                    view.edit_buffer = view
-                                                        .form_values
-                                                        .iter()
-                                                        .find(|(name, _)| {
-                                                            name == &view.widgets[index].name
-                                                        })
-                                                        .map(|(_, value)| value.clone())
-                                                        .unwrap_or_else(|| {
-                                                            view.widgets[index].value.clone()
-                                                        });
-                                                    eprintln!(
-                                                        "torcular-gui: edit field {} value {:?}",
-                                                        view.widgets[index].name, view.edit_buffer
-                                                    );
-                                                    view.status = Some(format!(
-                                                        "edit {}: {}",
-                                                        view.widgets[index].name, view.edit_buffer
-                                                    ));
-                                                    cx.notify();
-                                                    return;
-                                                }
-                                            }
-                                            view.begin_drag(pt);
-                                            cx.notify();
-                                        });
-                                    },
-                                );
-                                let drag = paint_entity.clone();
-                                window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
-                                    if event.pressed_button != Some(MouseButton::Left) {
-                                        return;
-                                    }
-                                    let local =
-                                        (f32::from(event.position.x), f32::from(event.position.y));
-                                    drag.update(cx, |view, cx| {
-                                        if view.selection.is_none() && view.draft.is_none() {
-                                            return;
-                                        }
-                                        let pt = view.to_points(
-                                            local,
-                                            (
-                                                f32::from(bounds.origin.x),
-                                                f32::from(bounds.origin.y),
-                                            ),
-                                        );
-                                        view.drag_to(pt);
-                                        cx.notify();
-                                    });
-                                });
-                                let up = paint_entity.clone();
-                                window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
-                                    up.update(cx, |view, cx| {
-                                        view.end_drag();
-                                        cx.notify();
-                                    });
-                                });
-                            },
+                            .size_full(),
                         )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    )
-                    .children(field_overlays.into_iter().map(
-                        |(x, y, box_width, box_height, text, active)| {
-                            let font = (box_height * 0.55).clamp(10.0, 22.0);
-                            div()
-                                .flex()
-                                .items_center()
-                                .absolute()
-                                .left(px(x - 1.0))
-                                .top(px(y - 1.0))
-                                .w(px(box_width + 2.0))
-                                .h(px(box_height.max(16.0) + 2.0))
-                                .overflow_hidden()
-                                .bg(if active { rgb(0xfff3b0) } else { rgb(0xffffff) })
-                                .text_color(rgb(0x000000))
-                                .text_size(px(font))
-                                .line_height(px(font * 1.12))
-                                .px_1()
-                                .border_1()
-                                .border_color(if active { rgb(0xff8c00) } else { rgb(0xc8c8c8) })
-                                .child(SharedString::from(text))
-                        },
-                    )),
-            ),
+                        .children(field_overlays.into_iter().map(
+                            |(x, y, box_width, box_height, text, active, sibling)| {
+                                let font = (box_height * 0.55).clamp(10.0, 22.0);
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .absolute()
+                                    .left(px(x - 1.0))
+                                    .top(px(y - 1.0))
+                                    .w(px(box_width + 2.0))
+                                    .h(px(box_height.max(16.0) + 2.0))
+                                    .overflow_hidden()
+                                    .bg(if active {
+                                        rgb(0xfff3b0)
+                                    } else if sibling {
+                                        rgb(0xfff0d8)
+                                    } else {
+                                        rgb(0xffffff)
+                                    })
+                                    .text_color(rgb(0x000000))
+                                    .text_size(px(font))
+                                    .line_height(px(font * 1.12))
+                                    .px_1()
+                                    .border_1()
+                                    .border_color(if active {
+                                        rgb(0xff8c00)
+                                    } else if sibling {
+                                        rgb(0xffb060)
+                                    } else {
+                                        rgb(0xc8c8c8)
+                                    })
+                                    .child(SharedString::from(text))
+                            },
+                        )),
+                ),
         )
         .child(
             div()
@@ -1025,9 +1158,11 @@ fn main() {
     let mut page = None;
     let mut selftest = false;
     let mut select = None;
+    let mut dump_widgets = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--selftest" => selftest = true,
+            "--widgets" => dump_widgets = true,
             "--page" => page = args.next().and_then(|value| value.parse::<u32>().ok()),
             "--lines" => {
                 select = Some([-1.0, -1.0, -1.0, -1.0]);
@@ -1055,6 +1190,35 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if dump_widgets {
+        let raster = match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
+            Ok(raster) => raster,
+            Err(error) => {
+                eprintln!("torcular-gui: {error}");
+                std::process::exit(1);
+            }
+        };
+        for (index, widget) in raster.widgets.iter().enumerate() {
+            let mut top = tiny_skia::Point::from_xy(widget.rect[0], widget.rect[3]);
+            let mut bottom = tiny_skia::Point::from_xy(widget.rect[2], widget.rect[1]);
+            raster.transform.map_point(&mut top);
+            raster.transform.map_point(&mut bottom);
+            println!(
+                "{index}: name={:?} pt=[{:.1},{:.1},{:.1},{:.1}] px=[{:.1},{:.1}] {:.1}x{:.1} value={:?}",
+                widget.name,
+                widget.rect[0],
+                widget.rect[1],
+                widget.rect[2],
+                widget.rect[3],
+                top.x.min(bottom.x),
+                top.y.min(bottom.y),
+                (bottom.x - top.x).abs(),
+                (bottom.y - top.y).abs(),
+                widget.value
+            );
+        }
+        return;
+    }
     if let Some(rect) = select {
         if rect == [-1.0, -1.0, -1.0, -1.0] {
             let raster =
