@@ -164,6 +164,8 @@ struct Viewer {
     find_forward: bool,
     outline: Vec<OutlineRow>,
     sidebar_open: bool,
+    thumbs_open: bool,
+    thumbs: Vec<(u32, Arc<RenderImage>)>,
     transform: Option<tiny_skia::Transform>,
     rendering: bool,
     pending: bool,
@@ -224,6 +226,8 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         find_forward: false,
         outline,
         sidebar_open: false,
+        thumbs_open: false,
+        thumbs: Vec::new(),
         transform: None,
         rendering: false,
         pending: false,
@@ -590,6 +594,9 @@ impl Viewer {
             self.find_matches.clear();
             self.find_index = 0;
             self.request_render(cx);
+            if self.thumbs_open {
+                self.request_thumbnails(cx);
+            }
             cx.notify();
         }
     }
@@ -830,22 +837,74 @@ impl Viewer {
         }
     }
 
+    fn jump_to_page(&mut self, page_index: u32, cx: &mut Context<Self>) {
+        let Some(position) = self
+            .pages
+            .iter()
+            .position(|info| info.index == page_index)
+        else {
+            return;
+        };
+        if position != self.page {
+            self.page = position;
+            self.selection = None;
+            self.draft = None;
+            self.find_matches.clear();
+            self.find_index = 0;
+            self.request_render(cx);
+        }
+        if self.thumbs_open {
+            self.request_thumbnails(cx);
+        }
+        cx.notify();
+    }
+
+    /// Renders low-dpi thumbnails for the pages around the current one.  Older
+    /// pages keep their bitmaps, so scrolling back is instant.
+    fn request_thumbnails(&mut self, cx: &mut Context<Self>) {
+        const RADIUS: u32 = 8;
+        const THUMB_DPI: f32 = 24.0;
+        let current = self.pages[self.page].index;
+        let last = self.pages.len() as u32;
+        let start = current.saturating_sub(RADIUS).max(1);
+        let end = current.saturating_add(RADIUS).min(last);
+        for index in start..=end {
+            if self.thumbs.iter().any(|(page, _)| *page == index) {
+                continue;
+            }
+            let Some(info) = self.pages.iter().find(|info| info.index == index).cloned() else {
+                continue;
+            };
+            let document = self.document.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { render_raster(&document, &info, THUMB_DPI) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |this, cx| {
+                    if let Ok(raster) = result {
+                        if let Some(buffer) =
+                            RgbaImage::from_raw(raster.width, raster.height, raster.rgba)
+                        {
+                            this.thumbs
+                                .push((index, Arc::new(RenderImage::new(vec![Frame::new(buffer)]))));
+                            cx.notify();
+                        }
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
     fn jump_outline(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(row) = self.outline.get(index).cloned() else {
             return;
         };
-        match row
-            .page
-            .and_then(|page| self.pages.iter().position(|info| info.index == page))
-        {
-            Some(position) => {
-                if position != self.page {
-                    self.page = position;
-                    self.selection = None;
-                    self.draft = None;
-                    self.find_matches.clear();
-                    self.request_render(cx);
-                }
+        match row.page {
+            Some(page) => {
+                self.jump_to_page(page, cx);
                 self.status = Some(format!("outline: {}", row.title));
             }
             None => {
@@ -1331,6 +1390,48 @@ impl Render for Viewer {
                     .on_click(cx.listener(move |this, _, _, cx| this.jump_outline(index, cx)))
             })
             .collect();
+        let thumb_rows: Vec<_> = self
+            .pages
+            .iter()
+            .map(|info| {
+                let index = info.index;
+                let image = self
+                    .thumbs
+                    .iter()
+                    .find(|(page, _)| *page == index)
+                    .map(|(_, image)| image.clone());
+                let current = index == page_number;
+                let preview = div()
+                    .w(px(110.0))
+                    .h(px(156.0))
+                    .bg(rgb(0x2f2f38))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .children(image.clone().map(|image| {
+                        img(image).w_full().h_full().object_fit(ObjectFit::Contain)
+                    }))
+                    .children(image.is_none().then(|| SharedString::from(format!("{index}"))));
+                div()
+                    .id(SharedString::from(format!("thumb-{index}")))
+                    .w_full()
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if current {
+                        rgb(0x35507a)
+                    } else {
+                        rgb(0x232329)
+                    })
+                    .child(preview)
+                    .child(div().text_xs().child(SharedString::from(format!("{index}"))))
+                    .on_click(cx.listener(move |this, _, _, cx| this.jump_to_page(index, cx)))
+            })
+            .collect();
         let find_rects: Vec<[f32; 4]> = if self.find_open {
             self.find_matches.clone()
         } else {
@@ -1477,9 +1578,20 @@ impl Render for Viewer {
                 .child(
                     button("contents", "Contents").on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_open = !this.sidebar_open;
+                        if this.sidebar_open {
+                            this.thumbs_open = false;
+                        }
                         cx.notify();
                     })),
                 )
+                .child(button("pages", "Pages").on_click(cx.listener(|this, _, _, cx| {
+                    this.thumbs_open = !this.thumbs_open;
+                    if this.thumbs_open {
+                        this.sidebar_open = false;
+                        this.request_thumbnails(cx);
+                    }
+                    cx.notify();
+                })))
                 .child(
                     button("copy", "Copy").on_click(cx.listener(|this, _, _, cx| {
                         this.copy_selection(cx);
@@ -1830,6 +1942,56 @@ impl Render for Viewer {
                 .absolute()
                 .left_0()
                 .top_0()
+                .w(px(146.0))
+                .h_full()
+                .bg(rgb(0x232329))
+                .border_1()
+                .border_color(rgb(0x3d3d45))
+                .flex()
+                .flex_col()
+                .children(self.thumbs_open.then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_2()
+                                .bg(rgb(0x2d2d34))
+                                .text_sm()
+                                .child(SharedString::from("Pages"))
+                                .child(
+                                    div()
+                                        .id("thumbs-close")
+                                        .px_2()
+                                        .cursor_pointer()
+                                        .child(SharedString::from("x"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.thumbs_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("thumb-scroll")
+                                .flex_1()
+                                .overflow_scroll()
+                                .px_1()
+                                .py_1()
+                                .children(thumb_rows),
+                        )
+                })),
+        )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
                 .w(px(260.0))
                 .h_full()
                 .bg(rgb(0x232329))
@@ -1889,6 +2051,7 @@ fn main() {
     let mut snap = None;
     let mut find_query = None;
     let mut dump_outline = false;
+    let mut thumb_page = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--selftest" => selftest = true,
@@ -1896,6 +2059,7 @@ fn main() {
             "--links" => dump_links = true,
             "--find" => find_query = args.next(),
             "--outline" => dump_outline = true,
+            "--thumb" => thumb_page = args.next().and_then(|value| value.parse::<u32>().ok()),
             "--snap" => {
                 snap = args.next().and_then(|value| {
                     let parts = value
@@ -1932,6 +2096,20 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(page) = thumb_page {
+        let Some(info) = viewer.pages.iter().find(|info| info.index == page).cloned() else {
+            eprintln!("torcular-gui: no page {page}");
+            std::process::exit(1);
+        };
+        match render_raster(&viewer.document, &info, 24.0) {
+            Ok(raster) => println!("thumb page {page}: {}x{}", raster.width, raster.height),
+            Err(error) => {
+                eprintln!("torcular-gui: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if dump_outline {
         for (index, row) in viewer.outline.iter().enumerate() {
             println!(
