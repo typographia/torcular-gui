@@ -729,9 +729,6 @@ impl Viewer {
         let fields = self.form_values.clone();
         let result = torcular_write::annotation::write_with_edit(&file, false, |document| {
             for (name, value) in &fields {
-                if value.is_empty() {
-                    continue;
-                }
                 torcular_write::formfill::fill_text_field(document, name, value)?;
             }
             for stroke in &strokes {

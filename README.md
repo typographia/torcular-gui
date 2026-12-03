@@ -34,7 +34,9 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
   URI with the platform handler; unsupported targets are reported in the
   status bar.
 - Forms: click a text field and type.  The field shows a yellow overlay with
-  the live value while it is being edited; Enter commits and saves.
+  the live value while it is being edited; Enter commits and saves.  Clearing
+  the text (Backspace over the whole value) and committing removes /V from the
+  field instead of keeping the old value.
 - Keyboard: Enter commits (and saves), Esc cancels, Tab commits and moves to
   the next field, PageUp/PageDown page, Ctrl+S saves, Ctrl+C copies the
   selection, Ctrl+Z undoes the last field commit or ink stroke.
