@@ -224,16 +224,19 @@ impl Render for Viewer {
             .child(
                 div()
                     .flex_1()
-                    .flex()
-                    .justify_center()
-                    .items_start()
+                    .id("page-scroll")
+                    .overflow_scroll()
                     .p_2()
-                    .children(self.image.as_ref().map(|image| {
-                        let scale = (900.0 / self.shown_width).min(1.0);
-                        img(Arc::clone(image))
-                            .w(px(self.shown_width * scale))
-                            .h(px(self.shown_height * scale))
-                    })),
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .children(self.image.as_ref().map(|image| {
+                                img(Arc::clone(image))
+                                    .w(px(self.shown_width))
+                                    .h(px(self.shown_height))
+                            })),
+                    ),
             )
     }
 }
