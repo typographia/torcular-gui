@@ -230,9 +230,12 @@ impl Render for Viewer {
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .justify_center()
                             .children(self.image.as_ref().map(|image| {
                                 img(Arc::clone(image))
+                                    .flex_none()
+                                    .object_fit(gpui::ObjectFit::Fill)
                                     .w(px(self.shown_width))
                                     .h(px(self.shown_height))
                             })),
