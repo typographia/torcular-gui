@@ -1,26 +1,70 @@
-//! A GPUI desktop shell over the reader (Zed's UI framework): one window,
-//! page navigation and zoom.  Page rasterisation runs on the background
-//! executor so the UI stays responsive while a page is being drawn.
+//! A GPUI desktop shell over the reader (Zed's UI framework): page
+//! navigation, zoom, text selection with copy, and ink annotation editing
+//! saved through torcular-write.  Rasterisation runs on the background
+//! executor so the UI stays responsive.
 
 use std::sync::Arc;
 
 use gpui::{
-    App, Application, Bounds, Context, Render, RenderImage, SharedString, Window, WindowBounds,
-    WindowOptions, div, img, prelude::*, px, rgb, size,
+    App, Application, Bounds, ClipboardItem, Context, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage, SharedString, Window,
+    WindowBounds, WindowOptions, canvas, div, img, point, prelude::*, px, quad, rgb, size,
 };
 use image::{Frame, RgbaImage};
 use torcular_content::interp::Interpreter;
 use torcular_content::{PageInfo, document_info};
 use torcular_syntax::{Document, PdfFile};
 
+#[derive(Clone)]
+struct PageLine {
+    bbox: [f32; 4],
+    text: String,
+}
+
 struct Raster {
     rgba: Vec<u8>,
     width: u32,
     height: u32,
+    lines: Vec<PageLine>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Select,
+    Ink,
+}
+
+#[derive(Clone)]
+struct Selection {
+    anchor: (f32, f32),
+    cursor: (f32, f32),
+    text: String,
+    rects: Vec<[f32; 4]>,
+}
+
+impl Selection {
+    fn new(anchor: (f32, f32)) -> Self {
+        Self {
+            anchor,
+            cursor: anchor,
+            text: String::new(),
+            rects: Vec::new(),
+        }
+    }
+
+    fn rect(&self) -> [f32; 4] {
+        [
+            self.anchor.0.min(self.cursor.0),
+            self.anchor.1.min(self.cursor.1),
+            self.anchor.0.max(self.cursor.0),
+            self.anchor.1.max(self.cursor.1),
+        ]
+    }
 }
 
 struct Viewer {
     title: SharedString,
+    path: String,
     document: Document,
     pages: Vec<PageInfo>,
     page: usize,
@@ -28,9 +72,15 @@ struct Viewer {
     image: Option<Arc<RenderImage>>,
     shown_width: f32,
     shown_height: f32,
+    lines: Vec<PageLine>,
     rendering: bool,
     pending: bool,
     error: Option<String>,
+    mode: Mode,
+    selection: Option<Selection>,
+    strokes: Vec<Vec<(f32, f32)>>,
+    draft: Option<Vec<(f32, f32)>>,
+    status: Option<String>,
 }
 
 fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
@@ -46,6 +96,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         .unwrap_or(0);
     Ok(Viewer {
         title: SharedString::from(path.to_string()),
+        path: path.to_string(),
         document,
         pages: info.pages,
         page: index,
@@ -53,9 +104,15 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         image: None,
         shown_width: 1.0,
         shown_height: 1.0,
+        lines: Vec::new(),
         rendering: false,
         pending: false,
         error: None,
+        mode: Mode::Select,
+        selection: None,
+        strokes: Vec::new(),
+        draft: None,
+        status: None,
     })
 }
 
@@ -67,7 +124,22 @@ fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raste
         .map_err(|error| format!("page {}: {error}", page.index))?;
     let search = torcular_content::FontSearch::default();
     let _ = interpreter.run_annotations(document, page.object_id, &search);
-    let (_layout, list) = interpreter.finish_page();
+    let (layout, list) = interpreter.finish_page();
+    let lines = layout
+        .build_item_text_page()
+        .lines
+        .into_iter()
+        .filter(|line| !line.text.trim().is_empty())
+        .map(|line| PageLine {
+            bbox: [
+                line.bbox.left as f32 / 1_000_000.0,
+                line.bbox.bottom as f32 / 1_000_000.0,
+                line.bbox.right as f32 / 1_000_000.0,
+                line.bbox.top as f32 / 1_000_000.0,
+            ],
+            text: line.text,
+        })
+        .collect();
     let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
     let pixmap = torcular_render::render(&list, &viewport).map_err(|error| error.to_string())?;
     let (width, height) = (pixmap.width(), pixmap.height());
@@ -92,10 +164,23 @@ fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raste
         rgba,
         width,
         height,
+        lines,
     })
 }
 
 impl Viewer {
+    fn pixels_per_point(&self) -> f32 {
+        self.dpi / 72.0
+    }
+
+    fn to_points(&self, local: (f32, f32), bounds: Bounds<gpui::Pixels>) -> (f32, f32) {
+        let scale = self.pixels_per_point();
+        (
+            (local.0 - f32::from(bounds.origin.x)) / scale,
+            (local.1 - f32::from(bounds.origin.y)) / scale,
+        )
+    }
+
     fn set_raster(&mut self, raster: Raster) {
         let buffer = match RgbaImage::from_raw(raster.width, raster.height, raster.rgba) {
             Some(buffer) => buffer,
@@ -107,6 +192,7 @@ impl Viewer {
         self.image = Some(Arc::new(RenderImage::new(vec![Frame::new(buffer)])));
         self.shown_width = raster.width as f32;
         self.shown_height = raster.height as f32;
+        self.lines = raster.lines;
         self.error = None;
     }
 
@@ -153,6 +239,9 @@ impl Viewer {
         let next = (self.page as isize + delta).clamp(0, self.pages.len() as isize - 1) as usize;
         if next != self.page {
             self.page = next;
+            self.selection = None;
+            self.strokes.clear();
+            self.draft = None;
             self.request_render(cx);
             cx.notify();
         }
@@ -163,25 +252,156 @@ impl Viewer {
         self.request_render(cx);
         cx.notify();
     }
+
+    fn begin_drag(&mut self, point: (f32, f32)) {
+        match self.mode {
+            Mode::Select => self.selection = Some(Selection::new(point)),
+            Mode::Ink => self.draft = Some(vec![point]),
+        }
+    }
+
+    fn drag_to(&mut self, point: (f32, f32)) {
+        match self.mode {
+            Mode::Select => {
+                if let Some(selection) = &mut self.selection {
+                    selection.cursor = point;
+                }
+            }
+            Mode::Ink => {
+                if let Some(draft) = &mut self.draft {
+                    if let Some(last) = draft.last() {
+                        if (last.0 - point.0).hypot(last.1 - point.1) >= 1.0 {
+                            draft.push(point);
+                        }
+                    } else {
+                        draft.push(point);
+                    }
+                }
+            }
+        }
+    }
+
+    fn end_drag(&mut self) {
+        match self.mode {
+            Mode::Select => {
+                let Some(selection) = &mut self.selection else {
+                    return;
+                };
+                let [x0, y0, x1, y1] = selection.rect();
+                let mut text = String::new();
+                let mut rects = Vec::new();
+                for line in &self.lines {
+                    let [lx0, ly0, lx1, ly1] = line.bbox;
+                    if lx1 >= x0 && lx0 <= x1 && ly1 >= y0 && ly0 <= y1 {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&line.text);
+                        rects.push(line.bbox);
+                    }
+                }
+                selection.text = text;
+                selection.rects = rects;
+            }
+            Mode::Ink => {
+                if let Some(draft) = self.draft.take() {
+                    if draft.len() >= 2 {
+                        self.strokes.push(draft);
+                    }
+                }
+            }
+        }
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(selection) = &self.selection {
+            if !selection.text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selection.text.clone()));
+                self.status = Some(format!("copied {} line(s)", selection.rects.len()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_annotations(&mut self, cx: &mut Context<Self>) {
+        if self.strokes.is_empty() {
+            self.status = Some("nothing to save".to_string());
+            cx.notify();
+            return;
+        }
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.status = Some(format!("read failed: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let file = PdfFile::from_bytes(bytes);
+        let strokes = self.strokes.clone();
+        let page_index = self.pages[self.page].index;
+        let output = format!("{}.edited.pdf", self.path);
+        let result = torcular_write::annotation::write_with_edit(&file, false, |document| {
+            for stroke in &strokes {
+                let mut x0 = f32::MAX;
+                let mut y0 = f32::MAX;
+                let mut x1 = f32::MIN;
+                let mut y1 = f32::MIN;
+                for (x, y) in stroke {
+                    x0 = x0.min(*x);
+                    y0 = y0.min(*y);
+                    x1 = x1.max(*x);
+                    y1 = y1.max(*y);
+                }
+                let spec = torcular_write::annotation::InkAnnotation {
+                    page: page_index,
+                    rect: [x0 - 4.0, y0 - 4.0, x1 + 4.0, y1 + 4.0],
+                    strokes: vec![stroke.iter().map(|(x, y)| [*x, *y]).collect()],
+                    ..Default::default()
+                };
+                torcular_write::annotation::create_ink_annotation(document, &spec)?;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(bytes) => match std::fs::write(&output, bytes) {
+                Ok(()) => self.status = Some(format!("saved {output}")),
+                Err(error) => self.status = Some(format!("write failed: {error}")),
+            },
+            Err(error) => self.status = Some(format!("save failed: {error}")),
+        }
+        cx.notify();
+    }
 }
 
 impl Render for Viewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page_number = self.pages[self.page].index;
-        let status = if self.rendering {
+        let mode = match self.mode {
+            Mode::Select => "select",
+            Mode::Ink => "ink",
+        };
+        let mut status = if self.rendering {
             "rendering...".to_string()
         } else if let Some(error) = &self.error {
             format!("error: {error}")
         } else {
             String::new()
         };
+        if let Some(note) = &self.status {
+            if !status.is_empty() {
+                status.push_str(" · ");
+            }
+            status.push_str(note);
+        }
         let label = format!(
-            "{}   page {}/{} ({})   {:.0} dpi   {}",
+            "{}   page {}/{} ({})   {:.0} dpi · {}   {}",
             self.title,
             self.page + 1,
             self.pages.len(),
             page_number,
             self.dpi,
+            mode,
             status
         );
         let button = |id: &'static str, text: &'static str| {
@@ -194,6 +414,20 @@ impl Render for Viewer {
                 .cursor_pointer()
                 .child(text)
         };
+        let width = self.shown_width;
+        let height = self.shown_height;
+        let dpi = self.dpi;
+        let selection_rects: Vec<[f32; 4]> = self
+            .selection
+            .as_ref()
+            .map(|selection| selection.rects.clone())
+            .unwrap_or_default();
+        let mut ink_lines: Vec<Vec<(f32, f32)>> = self.strokes.clone();
+        if let Some(draft) = &self.draft {
+            ink_lines.push(draft.clone());
+        }
+        let entity = cx.entity();
+        let paint_entity = entity.clone();
         div()
             .flex()
             .flex_col()
@@ -219,6 +453,20 @@ impl Render for Viewer {
                     .child(button("zoom-in", "+").on_click(cx.listener(|this, _, _, cx| {
                         this.zoom(1.25, cx);
                     })))
+                    .child(button("select", "Select").on_click(cx.listener(|this, _, _, cx| {
+                        this.mode = Mode::Select;
+                        cx.notify();
+                    })))
+                    .child(button("ink", "Ink").on_click(cx.listener(|this, _, _, cx| {
+                        this.mode = Mode::Ink;
+                        cx.notify();
+                    })))
+                    .child(button("copy", "Copy").on_click(cx.listener(|this, _, _, cx| {
+                        this.copy_selection(cx);
+                    })))
+                    .child(button("save", "Save").on_click(cx.listener(|this, _, _, cx| {
+                        this.save_annotations(cx);
+                    })))
                     .child(div().flex_1().text_lg().child(label)),
             )
             .child(
@@ -229,16 +477,105 @@ impl Render for Viewer {
                     .p_2()
                     .child(
                         div()
-                            .flex()
-                            .flex_none()
-                            .justify_center()
+                            .relative()
+                            .w(px(width))
+                            .h(px(height))
                             .children(self.image.as_ref().map(|image| {
                                 img(Arc::clone(image))
                                     .flex_none()
-                                    .object_fit(gpui::ObjectFit::Fill)
-                                    .w(px(self.shown_width))
-                                    .h(px(self.shown_height))
-                            })),
+                                    .object_fit(ObjectFit::Fill)
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .w(px(width))
+                                    .h(px(height))
+                            }))
+                            .child(
+                                canvas(
+                                    |bounds, _, _| bounds,
+                                    move |bounds, _, window, _cx| {
+                                        let origin = bounds.origin;
+                                        let scale = dpi / 72.0;
+                                        for rect in &selection_rects {
+                                            let x = f32::from(origin.x) + rect[0] * scale;
+                                            let y = f32::from(origin.y) + (height - rect[3]) * scale;
+                                            let w = (rect[2] - rect[0]) * scale;
+                                            let h = (rect[3] - rect[1]) * scale;
+                                            window.paint_quad(quad(
+                                                Bounds {
+                                                    origin: point(px(x), px(y)),
+                                                    size: size(px(w), px(h)),
+                                                },
+                                                px(2.0),
+                                                gpui::blue().opacity(0.25),
+                                                px(0.0),
+                                                gpui::transparent_black(),
+                                                Default::default(),
+                                            ));
+                                        }
+                                        for line in &ink_lines {
+                                            for pair in line.windows(2) {
+                                                let (ax, ay) = pair[0];
+                                                let (bx, by) = pair[1];
+                                                let x0 = f32::from(origin.x) + ax.min(bx) * scale;
+                                                let y0 = f32::from(origin.y) + (height - ay.max(by)) * scale;
+                                                let w = ((ax - bx).abs() * scale).max(1.0);
+                                                let h = ((ay - by).abs() * scale).max(2.0);
+                                                window.paint_quad(quad(
+                                                    Bounds {
+                                                        origin: point(px(x0), px(y0)),
+                                                        size: size(px(w), px(h)),
+                                                    },
+                                                    px(1.0),
+                                                    rgb(0xd04040),
+                                                    px(0.0),
+                                                    gpui::transparent_black(),
+                                                    Default::default(),
+                                                ));
+                                            }
+                                        }
+
+                                        let down = paint_entity.clone();
+                                        window.on_mouse_event(move |event: &MouseDownEvent, _, _, cx| {
+                                            if event.button != MouseButton::Left {
+                                                return;
+                                            }
+                                            let local = (f32::from(event.position.x), f32::from(event.position.y));
+                                            down.update(cx, |view, cx| {
+                                                let pt = view.to_points(local, bounds);
+                                                view.begin_drag(pt);
+                                                cx.notify();
+                                            });
+                                        });
+                                        let drag = paint_entity.clone();
+                                        window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
+                                            if event.pressed_button != Some(MouseButton::Left) {
+                                                return;
+                                            }
+                                            let local = (f32::from(event.position.x), f32::from(event.position.y));
+                                            drag.update(cx, |view, cx| {
+                                                if view.selection.is_none() && view.draft.is_none() {
+                                                    return;
+                                                }
+                                                let pt = view.to_points(local, bounds);
+                                                view.drag_to(pt);
+                                                cx.notify();
+                                            });
+                                        });
+                                        let up = paint_entity.clone();
+                                        window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
+                                            up.update(cx, |view, cx| {
+                                                view.end_drag();
+                                                cx.notify();
+                                            });
+                                        });
+                                    },
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                            ),
                     ),
             )
     }
@@ -275,16 +612,15 @@ fn main() {
             })
             .unwrap();
         println!(
-            "torcular-gui selftest: page {}/{} {}x{}",
+            "torcular-gui selftest: page {}/{} {}x{} {} line(s)",
             viewer.page + 1,
             viewer.pages.len(),
             raster.width,
-            raster.height
+            raster.height,
+            raster.lines.len()
         );
         return;
     }
-    let initial_width = 900.0f32;
-    let initial_height = 1000.0f32;
     let initial = render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi);
     match initial {
         Ok(raster) => viewer.set_raster(raster),
@@ -293,20 +629,17 @@ fn main() {
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(
             None,
-            size(px(initial_width + 24.0), px(initial_height + 64.0)),
+            size(px(1100.0), px(1000.0)),
             cx,
         );
-        let view = cx.open_window(
+        cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|_| viewer)
-            },
+            |_, cx| cx.new(|_| viewer),
         )
         .expect("open window");
-        let _ = view;
         cx.activate(true);
     });
 }

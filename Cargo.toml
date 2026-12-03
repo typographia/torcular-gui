@@ -17,3 +17,4 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-content = { path = "../torcular-content" }
 torcular-render = { path = "../torcular-render" }
+torcular-write = { path = "../torcular-write" }
