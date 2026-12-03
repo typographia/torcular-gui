@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, KeyDownEvent, MouseButton, MouseDownEvent,
+    App, Application, Bounds, ClipboardItem, Context, DispatchPhase, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage, SharedString, Window,
     WindowBounds, WindowOptions, canvas, div, img, point, prelude::*, px, quad, rgb, size,
 };
@@ -97,6 +98,7 @@ struct Viewer {
     draft: Option<Vec<(f32, f32)>>,
     status: Option<String>,
     last_click: Option<(f32, f32)>,
+    focus_handle: Option<FocusHandle>,
 }
 
 fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
@@ -135,6 +137,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         draft: None,
         status: None,
         last_click: None,
+        focus_handle: None,
     })
 }
 
@@ -619,12 +622,17 @@ impl Render for Viewer {
         let transform = self.transform;
         let widgets = self.widgets.clone();
         let editing = self.editing;
-        div()
+        let focus_handle = self.focus_handle.clone();
+        let mut root = div()
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(0x202024))
-            .text_color(rgb(0xffffff))
+            .text_color(rgb(0xffffff));
+        if let Some(handle) = &focus_handle {
+            root = root.track_focus(handle);
+        }
+        root
             .child(
                 div()
                     .flex()
@@ -779,12 +787,15 @@ impl Render for Viewer {
                                         }
 
                                         let down = paint_entity.clone();
-                                        window.on_mouse_event(move |event: &MouseDownEvent, _, _, cx| {
+                                        window.on_mouse_event(move |event: &MouseDownEvent, _, window, cx| {
                                             if event.button != MouseButton::Left {
                                                 return;
                                             }
                                             let local = (f32::from(event.position.x), f32::from(event.position.y));
                                             down.update(cx, |view, cx| {
+                                                if let Some(handle) = &view.focus_handle {
+                                                    window.focus(handle);
+                                                }
                                                 let pt = view.to_points(local, (f32::from(bounds.origin.x), f32::from(bounds.origin.y)));
                                                 if view.mode == Mode::Select {
                                                     if let Some(index) = view.hit_widget(pt) {
@@ -836,7 +847,10 @@ impl Render for Viewer {
                                         });
                                         let keys = paint_entity.clone();
                                         window.on_key_event(
-                                            move |event: &KeyDownEvent, _, _, cx| {
+                                            move |event: &KeyDownEvent, phase, _, cx| {
+                                                if phase != DispatchPhase::Bubble {
+                                                    return;
+                                                }
                                                 keys.update(cx, |view, cx| {
                                                     if view.editing.is_none() {
                                                         return;
@@ -999,7 +1013,13 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| viewer),
+            |window, cx| {
+                let handle = cx.focus_handle();
+                viewer.focus_handle = Some(handle.clone());
+                let view = cx.new(|_| viewer);
+                window.focus(&handle);
+                view
+            },
         )
         .expect("open window");
         cx.activate(true);
