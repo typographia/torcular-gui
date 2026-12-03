@@ -397,7 +397,7 @@ impl Viewer {
                         bbox[2] = bbox[2].max(cell.bbox[2]);
                         bbox[3] = bbox[3].max(cell.bbox[3]);
                     }
-                    let pad = (bbox[3] - bbox[1]) * 0.18;
+                    let pad = ((bbox[3] - bbox[1]) * 0.32).max(1.0);
                     rects.push([bbox[0], bbox[1] - pad, bbox[2], bbox[3] + pad]);
                 }
                 eprintln!(
