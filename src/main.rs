@@ -13,7 +13,7 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use torcular_content::interp::Interpreter;
-use torcular_content::{PageInfo, document_info};
+use torcular_content::{LinkTarget, PageInfo, document_info};
 use torcular_syntax::{Document, PdfFile};
 
 mod x11_focus;
@@ -22,6 +22,12 @@ mod x11_focus;
 struct PageLine {
     bbox: [f32; 4],
     text: String,
+}
+
+#[derive(Clone)]
+struct LinkBox {
+    rect: [f32; 4],
+    target: LinkTarget,
 }
 
 #[derive(Clone)]
@@ -59,6 +65,7 @@ struct Raster {
     height: u32,
     lines: Vec<PageLine>,
     widgets: Vec<FormWidget>,
+    links: Vec<LinkBox>,
     transform: tiny_skia::Transform,
 }
 
@@ -108,6 +115,7 @@ struct Viewer {
     shown_height: f32,
     lines: Vec<PageLine>,
     widgets: Vec<FormWidget>,
+    links: Vec<LinkBox>,
     form_values: Vec<(String, String)>,
     editing: Option<usize>,
     edit_buffer: String,
@@ -151,6 +159,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         shown_height: 1.0,
         lines: Vec::new(),
         widgets: Vec::new(),
+        links: Vec::new(),
         form_values: Vec::new(),
         editing: None,
         edit_buffer: String::new(),
@@ -311,12 +320,29 @@ fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raste
             })
         })
         .collect();
+    let links = torcular_content::document_links(document)
+        .into_iter()
+        .filter(|link| link.page == page.index)
+        .map(|link| {
+            let point = |value: i64| value as f32 / 1_000_000.0;
+            LinkBox {
+                rect: [
+                    point(link.rect.left),
+                    point(link.rect.bottom),
+                    point(link.rect.right),
+                    point(link.rect.top),
+                ],
+                target: link.target,
+            }
+        })
+        .collect();
     Ok(Raster {
         rgba,
         width,
         height,
         lines,
         widgets,
+        links,
         transform: viewport.transform(),
     })
 }
@@ -348,6 +374,7 @@ impl Viewer {
         self.shown_height = raster.height as f32;
         self.lines = raster.lines;
         self.widgets = raster.widgets;
+        self.links = raster.links;
         self.transform = Some(raster.transform);
         self.error = None;
     }
@@ -492,6 +519,43 @@ impl Viewer {
                 }
             }
         }
+    }
+
+    fn hit_link(&self, point: (f32, f32)) -> Option<usize> {
+        self.links.iter().position(|link| {
+            point.0 >= link.rect[0]
+                && point.0 <= link.rect[2]
+                && point.1 >= link.rect[1]
+                && point.1 <= link.rect[3]
+        })
+    }
+
+    fn follow_link(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(link) = self.links.get(index).cloned() else {
+            return;
+        };
+        match &link.target {
+            LinkTarget::Page(page) => {
+                match self.pages.iter().position(|info| info.index == *page) {
+                    Some(position) => {
+                        if position != self.page {
+                            self.page = position;
+                            self.selection = None;
+                            self.draft = None;
+                            self.request_render(cx);
+                        }
+                        self.status = Some(format!("link: page {page}"));
+                    }
+                    None => self.status = Some(format!("link: page {page} is not in the file")),
+                }
+            }
+            LinkTarget::Uri(uri) => {
+                cx.open_url(uri);
+                self.status = Some(format!("link: {uri}"));
+            }
+            target => self.status = Some(format!("link: unsupported target {target:?}")),
+        }
+        cx.notify();
     }
 
     fn highlight_selection(&mut self, cx: &mut Context<Self>) {
@@ -1125,6 +1189,10 @@ impl Render for Viewer {
                                                         view.start_edit(index, cx);
                                                         return;
                                                     }
+                                                    if let Some(index) = view.hit_link(pt) {
+                                                        view.follow_link(index, cx);
+                                                        return;
+                                                    }
                                                 }
                                                 view.begin_drag(pt);
                                                 cx.notify();
@@ -1233,10 +1301,12 @@ fn main() {
     let mut selftest = false;
     let mut select = None;
     let mut dump_widgets = false;
+    let mut dump_links = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--selftest" => selftest = true,
             "--widgets" => dump_widgets = true,
+            "--links" => dump_links = true,
             "--page" => page = args.next().and_then(|value| value.parse::<u32>().ok()),
             "--lines" => {
                 select = Some([-1.0, -1.0, -1.0, -1.0]);
@@ -1264,6 +1334,34 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if dump_links {
+        let raster = match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
+            Ok(raster) => raster,
+            Err(error) => {
+                eprintln!("torcular-gui: {error}");
+                std::process::exit(1);
+            }
+        };
+        for (index, link) in raster.links.iter().enumerate() {
+            let mut top = tiny_skia::Point::from_xy(link.rect[0], link.rect[3]);
+            let mut bottom = tiny_skia::Point::from_xy(link.rect[2], link.rect[1]);
+            raster.transform.map_point(&mut top);
+            raster.transform.map_point(&mut bottom);
+            println!(
+                "{index}: pt=[{:.1},{:.1},{:.1},{:.1}] px=[{:.1},{:.1}] {:.1}x{:.1} target={:?}",
+                link.rect[0],
+                link.rect[1],
+                link.rect[2],
+                link.rect[3],
+                top.x.min(bottom.x),
+                top.y.min(bottom.y),
+                (bottom.x - top.x).abs(),
+                (bottom.y - top.y).abs(),
+                link.target
+            );
+        }
+        return;
+    }
     if dump_widgets {
         let raster = match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
             Ok(raster) => raster,
