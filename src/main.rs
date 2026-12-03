@@ -13,7 +13,7 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use torcular_content::interp::Interpreter;
-use torcular_content::{LinkTarget, PageInfo, document_info};
+use torcular_content::{LinkTarget, OutlineItem, PageInfo, document_info, document_outlines};
 use torcular_syntax::{Document, PdfFile};
 
 mod x11_focus;
@@ -47,6 +47,13 @@ struct LinkBox {
 struct InkStroke {
     page: u32,
     points: Vec<(f32, f32)>,
+}
+
+#[derive(Clone)]
+struct OutlineRow {
+    title: String,
+    page: Option<u32>,
+    depth: usize,
 }
 
 #[derive(Clone)]
@@ -155,6 +162,8 @@ struct Viewer {
     find_matches: Vec<[f32; 4]>,
     find_index: usize,
     find_forward: bool,
+    outline: Vec<OutlineRow>,
+    sidebar_open: bool,
     transform: Option<tiny_skia::Transform>,
     rendering: bool,
     pending: bool,
@@ -185,6 +194,12 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
     let index = page_number
         .and_then(|number| info.pages.iter().position(|page| page.index == number))
         .unwrap_or(0);
+    let mut outline = Vec::new();
+    collect_outline(
+        &document_outlines(&document).unwrap_or_default(),
+        0,
+        &mut outline,
+    );
     Ok(Viewer {
         title: SharedString::from(path.to_string()),
         path: path.to_string(),
@@ -207,6 +222,8 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         find_matches: Vec::new(),
         find_index: 0,
         find_forward: false,
+        outline,
+        sidebar_open: false,
         transform: None,
         rendering: false,
         pending: false,
@@ -248,6 +265,17 @@ fn pick_lines<'a>(lines: &'a [PageLine], rect: [f32; 4]) -> Vec<&'a PageLine> {
         }
     }
     picked
+}
+
+fn collect_outline(items: &[OutlineItem], depth: usize, rows: &mut Vec<OutlineRow>) {
+    for item in items {
+        rows.push(OutlineRow {
+            title: item.title.clone(),
+            page: item.page,
+            depth,
+        });
+        collect_outline(&item.children, depth + 1, rows);
+    }
 }
 
 fn snap_caret_x(lines: &[PageLine], point: (f32, f32)) -> f32 {
@@ -802,6 +830,31 @@ impl Viewer {
         }
     }
 
+    fn jump_outline(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.outline.get(index).cloned() else {
+            return;
+        };
+        match row
+            .page
+            .and_then(|page| self.pages.iter().position(|info| info.index == page))
+        {
+            Some(position) => {
+                if position != self.page {
+                    self.page = position;
+                    self.selection = None;
+                    self.draft = None;
+                    self.find_matches.clear();
+                    self.request_render(cx);
+                }
+                self.status = Some(format!("outline: {}", row.title));
+            }
+            None => {
+                self.status = Some(format!("outline: {} has no page target", row.title));
+            }
+        }
+        cx.notify();
+    }
+
     fn hit_link(&self, point: (f32, f32)) -> Option<usize> {
         self.links.iter().position(|link| {
             point.0 >= link.rect[0]
@@ -1261,6 +1314,23 @@ impl Render for Viewer {
             .as_ref()
             .map(|selection| selection.rects.clone())
             .unwrap_or_default();
+        let outline_rows: Vec<_> = self
+            .outline
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let label = format!("{}{}", "  ".repeat(row.depth), row.title);
+                div()
+                    .id(SharedString::from(format!("outline-row-{index}")))
+                    .px_1()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_sm()
+                    .child(SharedString::from(label))
+                    .on_click(cx.listener(move |this, _, _, cx| this.jump_outline(index, cx)))
+            })
+            .collect();
         let find_rects: Vec<[f32; 4]> = if self.find_open {
             self.find_matches.clone()
         } else {
@@ -1404,6 +1474,12 @@ impl Render for Viewer {
                     this.mode = Mode::Stamp;
                     cx.notify();
                 })))
+                .child(
+                    button("contents", "Contents").on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_open = !this.sidebar_open;
+                        cx.notify();
+                    })),
+                )
                 .child(
                     button("copy", "Copy").on_click(cx.listener(|this, _, _, cx| {
                         this.copy_selection(cx);
@@ -1749,6 +1825,56 @@ impl Render for Viewer {
                     div().text_color(rgb(0x9aa0a6)).child(status_text)
                 }),
         )
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(px(260.0))
+                .h_full()
+                .bg(rgb(0x232329))
+                .border_1()
+                .border_color(rgb(0x3d3d45))
+                .flex()
+                .flex_col()
+                .children(self.sidebar_open.then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_2()
+                                .bg(rgb(0x2d2d34))
+                                .text_sm()
+                                .child(SharedString::from("Contents"))
+                                .child(
+                                    div()
+                                        .id("outline-close")
+                                        .px_2()
+                                        .cursor_pointer()
+                                        .child(SharedString::from("x"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("outline-scroll")
+                                .flex_1()
+                                .overflow_scroll()
+                                .px_2()
+                                .py_1()
+                                .children(outline_rows),
+                        )
+                })),
+        )
     }
 }
 
@@ -1762,12 +1888,14 @@ fn main() {
     let mut dump_links = false;
     let mut snap = None;
     let mut find_query = None;
+    let mut dump_outline = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--selftest" => selftest = true,
             "--widgets" => dump_widgets = true,
             "--links" => dump_links = true,
             "--find" => find_query = args.next(),
+            "--outline" => dump_outline = true,
             "--snap" => {
                 snap = args.next().and_then(|value| {
                     let parts = value
@@ -1804,6 +1932,17 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if dump_outline {
+        for (index, row) in viewer.outline.iter().enumerate() {
+            println!(
+                "{index}: {}{} -> {:?}",
+                "  ".repeat(row.depth),
+                row.title,
+                row.page
+            );
+        }
+        return;
+    }
     if let Some(query) = find_query {
         let raster = match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
             Ok(raster) => raster,

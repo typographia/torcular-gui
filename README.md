@@ -35,6 +35,9 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 - Links: clicking a /Link annotation jumps to its internal page or opens the
   URI with the platform handler; unsupported targets are reported in the
   status bar.
+- Contents opens a sidebar with the document outline (titles, nesting and
+  page targets from /Outlines); clicking an entry jumps to its page.  The x
+  in the sidebar header or the Contents button closes it.
 - Find: Ctrl+F opens a find bar.  Typing matches the loaded page
   case-insensitively, Enter cycles through the hits and, when the page has
   none, keeps searching page by page until the document ends; Esc closes.
