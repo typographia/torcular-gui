@@ -1,6 +1,6 @@
 //! A GPUI desktop shell over the reader (Zed's UI framework): one window,
-//! page navigation and zoom, with the page produced by the same
-//! interpreter/renderer as the CLI.
+//! page navigation and zoom.  Page rasterisation runs on the background
+//! executor so the UI stays responsive while a page is being drawn.
 
 use std::sync::Arc;
 
@@ -13,6 +13,12 @@ use torcular_content::interp::Interpreter;
 use torcular_content::{PageInfo, document_info};
 use torcular_syntax::{Document, PdfFile};
 
+struct Raster {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
 struct Viewer {
     title: SharedString,
     document: Document,
@@ -22,6 +28,8 @@ struct Viewer {
     image: Option<Arc<RenderImage>>,
     shown_width: f32,
     shown_height: f32,
+    rendering: bool,
+    error: Option<String>,
 }
 
 fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
@@ -35,7 +43,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
     let index = page_number
         .and_then(|number| info.pages.iter().position(|page| page.index == number))
         .unwrap_or(0);
-    let mut viewer = Viewer {
+    Ok(Viewer {
         title: SharedString::from(path.to_string()),
         document,
         pages: info.pages,
@@ -44,78 +52,123 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         image: None,
         shown_width: 1.0,
         shown_height: 1.0,
-    };
-    viewer.render_page()?;
-    Ok(viewer)
+        rendering: false,
+        error: None,
+    })
+}
+
+fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raster, String> {
+    let mut interpreter =
+        Interpreter::for_page(document, page.object_id, page.index, page.page_box.clone());
+    interpreter
+        .run_page(document, page.object_id)
+        .map_err(|error| format!("page {}: {error}", page.index))?;
+    let search = torcular_content::FontSearch::default();
+    let _ = interpreter.run_annotations(document, page.object_id, &search);
+    let (_layout, list) = interpreter.finish_page();
+    let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
+    let pixmap = torcular_render::render(&list, &viewport).map_err(|error| error.to_string())?;
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for pixel in pixmap.data().chunks_exact(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 || alpha == 255 {
+            rgba.extend_from_slice(pixel);
+        } else {
+            let scale = |channel: u8| {
+                ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
+            };
+            rgba.extend_from_slice(&[
+                scale(pixel[0]),
+                scale(pixel[1]),
+                scale(pixel[2]),
+                pixel[3],
+            ]);
+        }
+    }
+    Ok(Raster {
+        rgba,
+        width,
+        height,
+    })
 }
 
 impl Viewer {
-    fn render_page(&mut self) -> Result<(), String> {
-        let page = self
-            .pages
-            .get(self.page)
-            .ok_or_else(|| "page out of range".to_string())?;
-        let mut interpreter =
-            Interpreter::for_page(&self.document, page.object_id, page.index, page.page_box.clone());
-        interpreter
-            .run_page(&self.document, page.object_id)
-            .map_err(|error| format!("page {}: {error}", page.index))?;
-        let search = torcular_content::FontSearch::default();
-        let _ = interpreter.run_annotations(&self.document, page.object_id, &search);
-        let (_layout, list) = interpreter.finish_page();
-        let viewport = torcular_render::Viewport::from_page_box(&page.page_box, self.dpi);
-        let pixmap =
-            torcular_render::render(&list, &viewport).map_err(|error| error.to_string())?;
-        let (width, height) = (pixmap.width(), pixmap.height());
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        for pixel in pixmap.data().chunks_exact(4) {
-            let alpha = u32::from(pixel[3]);
-            if alpha == 0 || alpha == 255 {
-                rgba.extend_from_slice(pixel);
-            } else {
-                let scale = |channel: u8| {
-                    ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
-                };
-                rgba.extend_from_slice(&[
-                    scale(pixel[0]),
-                    scale(pixel[1]),
-                    scale(pixel[2]),
-                    pixel[3],
-                ]);
+    fn set_raster(&mut self, raster: Raster) {
+        let buffer = match RgbaImage::from_raw(raster.width, raster.height, raster.rgba) {
+            Some(buffer) => buffer,
+            None => {
+                self.error = Some("page bitmap size mismatch".to_string());
+                return;
             }
-        }
-        let buffer = RgbaImage::from_raw(width, height, rgba)
-            .ok_or_else(|| "page bitmap size mismatch".to_string())?;
+        };
         self.image = Some(Arc::new(RenderImage::new(vec![Frame::new(buffer)])));
-        self.shown_width = width as f32;
-        self.shown_height = height as f32;
-        Ok(())
+        self.shown_width = raster.width as f32;
+        self.shown_height = raster.height as f32;
+        self.error = None;
     }
 
-    fn step(&mut self, delta: isize) {
+    fn request_render(&mut self, cx: &mut Context<Self>) {
+        if self.rendering {
+            return;
+        }
+        let Some(page) = self.pages.get(self.page).cloned() else {
+            return;
+        };
+        self.rendering = true;
+        self.error = None;
+        let document = self.document.clone();
+        let dpi = self.dpi;
+        let task = cx
+            .background_executor()
+            .spawn(async move { render_raster(&document, &page, dpi) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.rendering = false;
+                match result {
+                    Ok(raster) => this.set_raster(raster),
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         let next = (self.page as isize + delta).clamp(0, self.pages.len() as isize - 1) as usize;
         if next != self.page {
             self.page = next;
-            let _ = self.render_page();
+            self.request_render(cx);
         }
     }
 
-    fn zoom(&mut self, factor: f32) {
+    fn zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
         self.dpi = (self.dpi * factor).clamp(36.0, 288.0);
-        let _ = self.render_page();
+        self.request_render(cx);
     }
 }
 
 impl Render for Viewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page_number = self.pages[self.page].index;
+        let status = if self.rendering {
+            "rendering...".to_string()
+        } else if let Some(error) = &self.error {
+            format!("error: {error}")
+        } else {
+            String::new()
+        };
         let label = format!(
-            "{}   page {}/{} ({})   {:.0} dpi",
+            "{}   page {}/{} ({})   {:.0} dpi   {}",
             self.title,
             self.page + 1,
             self.pages.len(),
             page_number,
-            self.dpi
+            self.dpi,
+            status
         );
         let button = |id: &'static str, text: &'static str| {
             div()
@@ -141,20 +194,16 @@ impl Render for Viewer {
                     .px_3()
                     .py_2()
                     .child(button("prev", "Prev").on_click(cx.listener(|this, _, _, cx| {
-                        this.step(-1);
-                        cx.notify();
+                        this.step(-1, cx);
                     })))
                     .child(button("next", "Next").on_click(cx.listener(|this, _, _, cx| {
-                        this.step(1);
-                        cx.notify();
+                        this.step(1, cx);
                     })))
                     .child(button("zoom-out", "-").on_click(cx.listener(|this, _, _, cx| {
-                        this.zoom(1.0 / 1.25);
-                        cx.notify();
+                        this.zoom(1.0 / 1.25, cx);
                     })))
                     .child(button("zoom-in", "+").on_click(cx.listener(|this, _, _, cx| {
-                        this.zoom(1.25);
-                        cx.notify();
+                        this.zoom(1.25, cx);
                     })))
                     .child(div().flex_1().text_lg().child(label)),
             )
@@ -191,7 +240,7 @@ fn main() {
         eprintln!("usage: torcular-gui <pdf> [--page N] [--selftest]");
         std::process::exit(2);
     };
-    let viewer = match open(&path, page) {
+    let mut viewer = match open(&path, page) {
         Ok(viewer) => viewer,
         Err(error) => {
             eprintln!("torcular-gui: {error}");
@@ -199,21 +248,43 @@ fn main() {
         }
     };
     if selftest {
-        println!("torcular-gui selftest: page {}/{}", viewer.page + 1, viewer.pages.len());
+        let raster = render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi)
+            .map_err(|error| {
+                eprintln!("torcular-gui: {error}");
+                std::process::exit(1);
+            })
+            .unwrap();
+        println!(
+            "torcular-gui selftest: page {}/{} {}x{}",
+            viewer.page + 1,
+            viewer.pages.len(),
+            raster.width,
+            raster.height
+        );
         return;
     }
+    let initial_width = 900.0f32;
+    let initial_height = 1000.0f32;
+    viewer.rendering = true;
     Application::new().run(move |cx: &mut App| {
-        let width = viewer.shown_width.min(900.0) + 24.0;
-        let height = viewer.shown_height.min(900.0) + 64.0;
-        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
-        cx.open_window(
+        let bounds = Bounds::centered(
+            None,
+            size(px(initial_width + 24.0), px(initial_height + 64.0)),
+            cx,
+        );
+        let view = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| viewer),
+            |_, cx| {
+                let view = cx.new(|_| viewer);
+                view.update(cx, |view, cx| view.request_render(cx));
+                view
+            },
         )
         .expect("open window");
+        let _ = view;
         cx.activate(true);
     });
 }
