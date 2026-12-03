@@ -29,6 +29,7 @@ struct Viewer {
     shown_width: f32,
     shown_height: f32,
     rendering: bool,
+    pending: bool,
     error: Option<String>,
 }
 
@@ -53,6 +54,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         shown_width: 1.0,
         shown_height: 1.0,
         rendering: false,
+        pending: false,
         error: None,
     })
 }
@@ -110,15 +112,18 @@ impl Viewer {
 
     fn request_render(&mut self, cx: &mut Context<Self>) {
         if self.rendering {
+            self.pending = true;
             return;
         }
         let Some(page) = self.pages.get(self.page).cloned() else {
             return;
         };
         self.rendering = true;
+        self.pending = false;
         self.error = None;
         let document = self.document.clone();
         let dpi = self.dpi;
+        let page_index = page.index;
         let task = cx
             .background_executor()
             .spawn(async move { render_raster(&document, &page, dpi) });
@@ -126,9 +131,16 @@ impl Viewer {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.rendering = false;
-                match result {
-                    Ok(raster) => this.set_raster(raster),
-                    Err(error) => this.error = Some(error),
+                let stale = this.pages[this.page].index != page_index
+                    || (this.dpi - dpi).abs() > f32::EPSILON;
+                if !stale {
+                    match result {
+                        Ok(raster) => this.set_raster(raster),
+                        Err(error) => this.error = Some(error),
+                    }
+                }
+                if stale || this.pending {
+                    this.request_render(cx);
                 }
                 cx.notify();
             })
@@ -142,12 +154,14 @@ impl Viewer {
         if next != self.page {
             self.page = next;
             self.request_render(cx);
+            cx.notify();
         }
     }
 
     fn zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
         self.dpi = (self.dpi * factor).clamp(36.0, 288.0);
         self.request_render(cx);
+        cx.notify();
     }
 }
 
@@ -265,7 +279,11 @@ fn main() {
     }
     let initial_width = 900.0f32;
     let initial_height = 1000.0f32;
-    viewer.rendering = true;
+    let initial = render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi);
+    match initial {
+        Ok(raster) => viewer.set_raster(raster),
+        Err(error) => viewer.error = Some(error),
+    }
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(
             None,
@@ -278,9 +296,7 @@ fn main() {
                 ..Default::default()
             },
             |_, cx| {
-                let view = cx.new(|_| viewer);
-                view.update(cx, |view, cx| view.request_render(cx));
-                view
+                cx.new(|_| viewer)
             },
         )
         .expect("open window");
