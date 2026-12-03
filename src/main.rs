@@ -204,6 +204,46 @@ fn pick_lines<'a>(lines: &'a [PageLine], rect: [f32; 4]) -> Vec<&'a PageLine> {
     picked
 }
 
+fn snap_caret_x(lines: &[PageLine], point: (f32, f32)) -> f32 {
+    let cells = lines.iter().collect::<Vec<_>>();
+    let groups = group_lines(cells);
+    let mut best: Option<(f32, &Vec<&PageLine>)> = None;
+    for group in &groups {
+        let (mut bottom, mut top) = (f32::MAX, f32::MIN);
+        for cell in group {
+            bottom = bottom.min(cell.bbox[1]);
+            top = top.max(cell.bbox[3]);
+        }
+        let distance = ((bottom + top) / 2.0 - point.1).abs();
+        if best.as_ref().is_none_or(|(current, _)| distance < *current) {
+            best = Some((distance, group));
+        }
+    }
+    let Some((distance, group)) = best else {
+        return point.0;
+    };
+    let (mut bottom, mut top) = (f32::MAX, f32::MIN);
+    for cell in group {
+        bottom = bottom.min(cell.bbox[1]);
+        top = top.max(cell.bbox[3]);
+    }
+    if distance > (top - bottom).max(1.0) * 2.0 {
+        return point.0;
+    }
+    let mut snapped = point.0;
+    let mut best_distance = f32::MAX;
+    for cell in group {
+        for edge in [cell.bbox[0], cell.bbox[2]] {
+            let distance = (edge - point.0).abs();
+            if distance < best_distance {
+                best_distance = distance;
+                snapped = edge;
+            }
+        }
+    }
+    snapped
+}
+
 fn group_lines<'a>(picked: Vec<&'a PageLine>) -> Vec<Vec<&'a PageLine>> {
     let mut groups: Vec<Vec<&PageLine>> = Vec::new();
     for cell in picked {
@@ -435,12 +475,20 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Nearest glyph edge in the line under the click, so a selection starts
+    /// and ends on character boundaries instead of cutting through a glyph.
+    fn snap_caret_x(&self, point: (f32, f32)) -> f32 {
+        snap_caret_x(&self.lines, point)
+    }
+
     fn begin_drag(&mut self, point: (f32, f32)) {
         self.last_click = Some(point);
         self.status = Some(format!("click at ({:.1}, {:.1}) pt", point.0, point.1));
-        eprintln!("torcular-gui: begin drag at {point:?} mode={:?}", self.mode);
         match self.mode {
-            Mode::Select => self.selection = Some(Selection::new(point)),
+            Mode::Select => {
+                let anchor = (self.snap_caret_x(point), point.1);
+                self.selection = Some(Selection::new(anchor));
+            }
             Mode::Ink => self.draft = Some(vec![point]),
         }
     }
@@ -454,8 +502,9 @@ impl Viewer {
         );
         match self.mode {
             Mode::Select => {
+                let snapped = self.snap_caret_x(point);
                 if let Some(selection) = &mut self.selection {
-                    selection.cursor = point;
+                    selection.cursor = (snapped, point.1);
                 }
             }
             Mode::Ink => {
@@ -1302,11 +1351,21 @@ fn main() {
     let mut select = None;
     let mut dump_widgets = false;
     let mut dump_links = false;
+    let mut snap = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--selftest" => selftest = true,
             "--widgets" => dump_widgets = true,
             "--links" => dump_links = true,
+            "--snap" => {
+                snap = args.next().and_then(|value| {
+                    let parts = value
+                        .split(',')
+                        .filter_map(|part| part.trim().parse::<f32>().ok())
+                        .collect::<Vec<_>>();
+                    (parts.len() == 2).then(|| (parts[0], parts[1]))
+                })
+            }
             "--page" => page = args.next().and_then(|value| value.parse::<u32>().ok()),
             "--lines" => {
                 select = Some([-1.0, -1.0, -1.0, -1.0]);
@@ -1334,6 +1393,18 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(point) = snap {
+        let raster = match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
+            Ok(raster) => raster,
+            Err(error) => {
+                eprintln!("torcular-gui: {error}");
+                std::process::exit(1);
+            }
+        };
+        let snapped = snap_caret_x(&raster.lines, point);
+        println!("snap {point:?} -> x {snapped:.3}");
+        return;
+    }
     if dump_links {
         let raster = match render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi) {
             Ok(raster) => raster,

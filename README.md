@@ -25,7 +25,8 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 - Prev / Next page, `-` / `+` zoom (25% steps, re-rasterised on the background
   executor).
 - Select: drag across text to highlight glyph boxes, Copy puts the text on the
-  clipboard.
+  clipboard.  The anchor and cursor snap to the nearest glyph edge in the line
+  under the pointer, so a drag starts and ends on whole characters.
 - Ink: drag to draw; strokes are written as Ink annotations on Save.
 - Highlight: select text, press Highlight, and Save writes a /Highlight
   annotation (/QuadPoints per line, Multiply appearance) over the selection.
