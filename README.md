@@ -23,7 +23,9 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 ## Using the shell
 
 - Prev / Next page, `-` / `+` zoom (25% steps, re-rasterised on the background
-  executor).
+  executor).  The last three page/dpi rasters are cached, so paging back (or
+  PgUp/PgDn/Home/End) re-applies the bitmap immediately; changing pages
+  commits an open field edit first.
 - Select: drag across text to highlight glyph boxes, Copy puts the text on the
   clipboard.  The anchor and cursor snap to the nearest glyph edge in the line
   under the pointer, so a drag starts and ends on whole characters.
