@@ -20,5 +20,28 @@ ln -sf /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 /tmp/xkblib/libxkbcommon-
 LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 ```
 
-The app renders one page per invocation; paging, zoom and text selection are
-the next GPUI steps.
+## Using the shell
+
+- Prev / Next page, `-` / `+` zoom (25% steps, re-rasterised on the background
+  executor).
+- Select: drag across text to highlight glyph boxes, Copy puts the text on the
+  clipboard.
+- Ink: drag to draw; strokes are written as Ink annotations on Save.
+- Forms: click a text field and type.  The field shows a yellow overlay with
+  the live value while it is being edited; Enter commits and saves.
+- Save (or Enter) writes the edited document to
+  `$XDG_DATA_HOME/torcular/edits/<filename>.edited.pdf` (default
+  `~/.local/share/...`); the status bar prints the path.
+
+## Backends and input
+
+gpui is built with both `x11` and `wayland`; when `WAYLAND_DISPLAY` is set the
+Wayland backend is used, which is what a GNOME Wayland session needs.  Under
+X11 the shell re-sends `_NET_ACTIVE_WINDOW` with a real server timestamp:
+mutter rejects the `CurrentTime` request that gpui emits, so the window never
+receives keyboard focus and typed characters are dropped.
+
+Keyboard listeners must be registered on the element that owns the focus
+handle (`div().track_focus(handle).on_key_down(...)`); `window.on_key_event`
+attaches to the node that is being painted, which is not on the focus dispatch
+path.

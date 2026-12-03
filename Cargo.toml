@@ -11,7 +11,7 @@ name = "torcular-gui"
 path = "src/main.rs"
 
 [dependencies]
-gpui = { version = "0.2", default-features = false, features = ["x11"] }
+gpui = { version = "0.2", default-features = false, features = ["x11", "wayland"] }
 libc = "=0.2.189"
 image = { version = "0.25", default-features = false, features = ["png"] }
 torcular-syntax = { path = "../torcular-syntax" }
@@ -19,3 +19,4 @@ torcular-content = { path = "../torcular-content" }
 torcular-render = { path = "../torcular-render" }
 torcular-write = { path = "../torcular-write" }
 tiny-skia = "0.12"
+x11rb = "0.13"
