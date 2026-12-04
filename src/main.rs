@@ -1817,13 +1817,23 @@ impl Render for Viewer {
                 Some((x, y, box_width, box_height, text, active, sibling))
             })
             .collect();
-        let mut root = div()
-            .id("viewer-root")
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(0x202024))
-            .text_color(rgb(0xffffff));
+    let panel_width = if self.sidebar_open {
+        260.0
+    } else if self.thumbs_open {
+        146.0
+    } else {
+        0.0
+    };
+    let mut root = div()
+        .id("viewer-root")
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(rgb(0x202024))
+        .text_color(rgb(0xffffff));
+    if panel_width > 0.0 {
+        root = root.pl(px(panel_width));
+    }
         if let Some(handle) = &focus_handle {
             root = root.track_focus(handle).on_key_down(
                 cx.listener(|view, event: &KeyDownEvent, _window, cx| view.handle_key(event, cx)),
@@ -2257,7 +2267,7 @@ impl Render for Viewer {
                     div().text_color(rgb(0x9aa0a6)).child(status_text)
                 }),
         )
-        .child(
+        .children(self.thumbs_open.then(|| {
             div()
                 .absolute()
                 .left_0()
@@ -2305,9 +2315,9 @@ impl Render for Viewer {
                                 .py_1()
                                 .children(thumb_rows),
                         )
-                })),
-        )
-        .child(
+                }))
+        }))
+        .children(self.sidebar_open.then(|| {
             div()
                 .absolute()
                 .left_0()
@@ -2355,8 +2365,8 @@ impl Render for Viewer {
                                 .py_1()
                                 .children(outline_rows),
                         )
-                })),
-        )
+                }))
+        }))
     }
 }
 
