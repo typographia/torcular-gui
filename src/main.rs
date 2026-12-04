@@ -393,6 +393,39 @@ fn select_text(lines: &[PageLine], rect: [f32; 4]) -> (String, usize) {
     (text, groups.len())
 }
 
+/// Paints a display list into premultiplied RGBA.  Native builds use the wgpu
+/// backend by default and fall back to the CPU rasteriser when no adapter is
+/// available; the renderer is created once and shared between the background
+/// page tasks.
+fn render_bitmap(
+    list: &torcular_display::DisplayList,
+    viewport: &torcular_display::Viewport,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    #[cfg(feature = "gpu")]
+    {
+        use std::sync::{Mutex, OnceLock};
+        static GPU: OnceLock<Mutex<Option<torcular_gpu::GpuRenderer>>> = OnceLock::new();
+        let cell = GPU.get_or_init(|| Mutex::new(torcular_gpu::GpuRenderer::new()));
+        if let Ok(mut guard) = cell.lock() {
+            if let Some(gpu) = guard.as_ref() {
+                static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+                ANNOUNCED.call_once(|| eprintln!("torcular-gui: painting with wgpu"));
+                let frame = gpu.render(
+                    list,
+                    viewport.pixel_width(),
+                    viewport.pixel_height(),
+                    viewport.transform(),
+                );
+                return Ok((frame.width, frame.height, frame.rgba));
+            }
+        }
+    }
+    static CPU_ANNOUNCED: std::sync::Once = std::sync::Once::new();
+    CPU_ANNOUNCED.call_once(|| eprintln!("torcular-gui: painting with the CPU rasteriser"));
+    let pixmap = torcular_render::render(list, viewport).map_err(|error| error.to_string())?;
+    Ok((pixmap.width(), pixmap.height(), pixmap.data().to_vec()))
+}
+
 fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raster, String> {
     render_page(document, page, dpi, true)
 }
@@ -435,10 +468,9 @@ fn render_page(
     }
     let lines = cells;
     let viewport = torcular_render::Viewport::from_page_box(&page.page_box, dpi);
-    let pixmap = torcular_render::render(&list, &viewport).map_err(|error| error.to_string())?;
-    let (width, height) = (pixmap.width(), pixmap.height());
+    let (width, height, bitmap) = render_bitmap(&list, &viewport)?;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for pixel in pixmap.data().chunks_exact(4) {
+    for pixel in bitmap.chunks_exact(4) {
         let alpha = u32::from(pixel[3]);
         if alpha == 0 || alpha == 255 {
             rgba.extend_from_slice(pixel);

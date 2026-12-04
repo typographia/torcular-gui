@@ -16,7 +16,15 @@ libc = "=0.2.189"
 image = { version = "0.25", default-features = false, features = ["png"] }
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-content = { path = "../torcular-content" }
+torcular-display = { path = "../torcular-display" }
 torcular-render = { path = "../torcular-render" }
+torcular-gpu = { path = "../torcular-gpu", optional = true }
 torcular-write = { path = "../torcular-write" }
 tiny-skia = "0.12"
 x11rb = "0.13"
+
+[features]
+# Native builds paint through wgpu by default; the CPU rasteriser stays as the
+# fallback when no adapter is available.
+default = ["gpu"]
+gpu = ["dep:torcular-gpu"]
