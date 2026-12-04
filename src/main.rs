@@ -499,7 +499,12 @@ fn render_page(
         lines,
         widgets,
         links,
-        transform: viewport.transform(),
+        transform: {
+            let affine = viewport.transform();
+            tiny_skia::Transform::from_row(
+                affine.sx, affine.kx, affine.ky, affine.sy, affine.tx, affine.ty,
+            )
+        },
     })
 }
 
