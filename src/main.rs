@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, Div, FocusHandle, KeyDownEvent,
+    App, Application, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, KeyDownEvent,
     PathPromptOptions, ScrollHandle,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage,
     SharedString, Window, WindowBounds, WindowOptions, canvas, div, img, point, prelude::*, px,
@@ -1116,7 +1116,7 @@ impl Viewer {
                 .iter()
                 .find(|(page, dpi, _)| *page == page_index && (*dpi - self.dpi).abs() < 0.5)
                 .map(|(_, _, image)| image.clone());
-            let page = div()
+            let mut page = div()
                 .id(SharedString::from(format!("continuous-{page_index}")))
                 .relative()
                 .w(px(width))
@@ -1142,8 +1142,12 @@ impl Viewer {
                         .text_color(rgb(0x202020))
                         .text_xs()
                         .child(SharedString::from(format!("{page_index}"))),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.jump_to_page(page_index, cx)));
+                );
+            if current {
+                page = page.child(self.interaction_layer(cx.entity(), cx));
+            }
+            let page =
+                page.on_click(cx.listener(move |this, _, _, cx| this.jump_to_page(page_index, cx)));
             column = column.child(page);
         }
         let content_height = self.page_tops[render_last] + self.page_metrics[render_last].1 + PAGE_GAP;
@@ -1616,6 +1620,277 @@ impl Viewer {
     }
 }
 
+impl Viewer {
+    /// Page interaction layer: selection bands, find hits, highlights, ink,
+    /// widget outlines and the mouse handlers.  Shared by the paged view and by
+    /// the focused page inside the continuous view.
+    fn interaction_layer(
+        &self,
+        paint_entity: Entity<Self>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let transform = self.transform;
+        let page_number = self.pages[self.page].index;
+        let selection_rects: Vec<[f32; 4]> = self
+            .selection
+            .as_ref()
+            .map(|selection| selection.rects.clone())
+            .unwrap_or_default();
+        let find_rects: Vec<[f32; 4]> = if self.find_open {
+            self.find_matches.clone()
+        } else {
+            Vec::new()
+        };
+        let find_active = self.find_index;
+        let caret_rects: Vec<[f32; 4]> = self
+            .carets
+            .iter()
+            .filter(|mark| mark.page == page_number)
+            .map(|mark| mark.rect)
+            .collect();
+        let highlight_rects: Vec<[f32; 4]> = self
+            .highlights
+            .iter()
+            .filter(|mark| mark.page == page_number)
+            .flat_map(|mark| mark.rects.iter().copied())
+            .collect();
+        let mut ink_lines: Vec<Vec<(f32, f32)>> = self
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.page == page_number)
+            .map(|stroke| stroke.points.clone())
+            .collect();
+        if let Some(draft) = &self.draft {
+            ink_lines.push(draft.clone());
+        }
+        let widgets = self.widgets.clone();
+        let editing = self.editing;
+        let last_click = self.last_click;
+
+            canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, window, _cx| {
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    if let Some(t) = transform {
+                        let map = |x: f32, y: f32| {
+                            let mut p = tiny_skia::Point::from_xy(x, y);
+                            t.map_point(&mut p);
+                            (ox + p.x, oy + p.y)
+                        };
+                        if let Some(click) = last_click {
+                            let (mx, my) = map(click.0, click.1);
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(px(mx - 4.0), px(my - 4.0)),
+                                    size: size(px(8.0), px(8.0)),
+                                },
+                                px(4.0),
+                                rgb(0x30ff30),
+                                px(0.0),
+                                gpui::transparent_black(),
+                                Default::default(),
+                            ));
+                        }
+                        for (index, rect) in find_rects.iter().enumerate() {
+                            let (ax, ay) = map(rect[0], rect[3]);
+                            let (bx, by) = map(rect[2], rect[1]);
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
+                                    size: size(
+                                        px((bx - ax).abs().max(1.0)),
+                                        px((by - ay).abs().max(1.0)),
+                                    ),
+                                },
+                                px(0.0),
+                                if index == find_active {
+                                    gpui::rgba(0xff8c0080)
+                                } else {
+                                    gpui::rgba(0xffe00059)
+                                },
+                                px(if index == find_active { 2.0 } else { 0.0 }),
+                                gpui::transparent_black(),
+                                Default::default(),
+                            ));
+                        }
+                        for rect in &highlight_rects {
+                            let (ax, ay) = map(rect[0], rect[3]);
+                            let (bx, by) = map(rect[2], rect[1]);
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
+                                    size: size(
+                                        px((bx - ax).abs().max(1.0)),
+                                        px((by - ay).abs().max(1.0)),
+                                    ),
+                                },
+                                px(0.0),
+                                gpui::yellow().opacity(0.35),
+                                px(0.0),
+                                gpui::transparent_black(),
+                                Default::default(),
+                            ));
+                        }
+                        for rect in &selection_rects {
+                            let (ax, ay) = map(rect[0], rect[3]);
+                            let (bx, by) = map(rect[2], rect[1]);
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
+                                    size: size(
+                                        px((bx - ax).abs().max(1.0)),
+                                        px((by - ay).abs().max(1.0)),
+                                    ),
+                                },
+                                px(2.0),
+                                gpui::blue().opacity(0.25),
+                                px(0.0),
+                                gpui::transparent_black(),
+                                Default::default(),
+                            ));
+                        }
+                        for (index, widget) in widgets.iter().enumerate() {
+                            let (ax, ay) = map(widget.rect[0], widget.rect[3]);
+                            let (bx, by) = map(widget.rect[2], widget.rect[1]);
+                            let active = editing == Some(index);
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
+                                    size: size(
+                                        px((bx - ax).abs().max(1.0)),
+                                        px((by - ay).abs().max(1.0)),
+                                    ),
+                                },
+                                px(0.0),
+                                if active {
+                                    gpui::yellow().opacity(0.25)
+                                } else {
+                                    gpui::transparent_black()
+                                },
+                                px(1.0),
+                                if active { rgb(0xffd030) } else { rgb(0xffa500) },
+                                Default::default(),
+                            ));
+                        }
+                        for line in &ink_lines {
+                            if line.len() < 2 {
+                                continue;
+                            }
+                            let mut builder = gpui::PathBuilder::stroke(px(2.0));
+                            for (index, cell) in line.iter().enumerate() {
+                                let (x, y) = map(cell.0, cell.1);
+                                if index == 0 {
+                                    builder.move_to(point(px(x), px(y)));
+                                } else {
+                                    builder.line_to(point(px(x), px(y)));
+                                }
+                            }
+                            if let Ok(path) = builder.build() {
+                                window.paint_path(path, rgb(0xd04040));
+                            }
+                        }
+                        for rect in &caret_rects {
+                            let (x0, y0) = map(rect[0], rect[1]);
+                            let (x1, y1) = map(rect[2], rect[3]);
+                            let top = y0.min(y1);
+                            let height = (y1 - y0).abs().max(1.0);
+                            let x = (x0 + x1) / 2.0;
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(px(x - 0.75), px(top)),
+                                    size: size(px(1.5), px(height)),
+                                },
+                                px(0.0),
+                                rgb(0xd04040),
+                                px(0.0),
+                                gpui::transparent_black(),
+                                Default::default(),
+                            ));
+                        }
+                    }
+
+                    let down = paint_entity.clone();
+                    window.on_mouse_event(
+                        move |event: &MouseDownEvent, _, window, cx| {
+                            if event.button != MouseButton::Left {
+                                return;
+                            }
+                            let local = (
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                            );
+                            window.activate_window();
+                            x11_focus::activate();
+                            down.update(cx, |view, cx| {
+                                if let Some(handle) = &view.focus_handle {
+                                    window.focus(handle);
+                                }
+                                let pt = view.to_points(
+                                    local,
+                                    (
+                                        f32::from(bounds.origin.x),
+                                        f32::from(bounds.origin.y),
+                                    ),
+                                );
+                                if view.mode == Mode::Select {
+                                    if let Some(index) = view.hit_widget(pt) {
+                                        view.start_edit(index, cx);
+                                        return;
+                                    }
+                                    if let Some(index) = view.hit_link(pt) {
+                                        view.follow_link(index, cx);
+                                        return;
+                                    }
+                                }
+                                view.begin_drag(pt);
+                                cx.notify();
+                            });
+                        },
+                    );
+                    let drag = paint_entity.clone();
+                    window.on_mouse_event(
+                        move |event: &MouseMoveEvent, _, _, cx| {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                return;
+                            }
+                            let local = (
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                            );
+                            drag.update(cx, |view, cx| {
+                                if view.selection.is_none() && view.draft.is_none()
+                                {
+                                    return;
+                                }
+                                let pt = view.to_points(
+                                    local,
+                                    (
+                                        f32::from(bounds.origin.x),
+                                        f32::from(bounds.origin.y),
+                                    ),
+                                );
+                                view.drag_to(pt);
+                                cx.notify();
+                            });
+                        },
+                    );
+                    let up = paint_entity.clone();
+                    window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
+                        up.update(cx, |view, cx| {
+                            view.end_drag();
+                            cx.notify();
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+    }
+}
+
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page_number = self.pages[self.page].index;
@@ -1965,229 +2240,7 @@ impl Render for Viewer {
                                 .w(px(width))
                                 .h(px(height))
                         }))
-                        .child(
-                            canvas(
-                                |bounds, _, _| bounds,
-                                move |bounds, _, window, _cx| {
-                                    let ox = f32::from(bounds.origin.x);
-                                    let oy = f32::from(bounds.origin.y);
-                                    if let Some(t) = transform {
-                                        let map = |x: f32, y: f32| {
-                                            let mut p = tiny_skia::Point::from_xy(x, y);
-                                            t.map_point(&mut p);
-                                            (ox + p.x, oy + p.y)
-                                        };
-                                        if let Some(click) = last_click {
-                                            let (mx, my) = map(click.0, click.1);
-                                            window.paint_quad(quad(
-                                                Bounds {
-                                                    origin: point(px(mx - 4.0), px(my - 4.0)),
-                                                    size: size(px(8.0), px(8.0)),
-                                                },
-                                                px(4.0),
-                                                rgb(0x30ff30),
-                                                px(0.0),
-                                                gpui::transparent_black(),
-                                                Default::default(),
-                                            ));
-                                        }
-                                        for (index, rect) in find_rects.iter().enumerate() {
-                                            let (ax, ay) = map(rect[0], rect[3]);
-                                            let (bx, by) = map(rect[2], rect[1]);
-                                            window.paint_quad(quad(
-                                                Bounds {
-                                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
-                                                    size: size(
-                                                        px((bx - ax).abs().max(1.0)),
-                                                        px((by - ay).abs().max(1.0)),
-                                                    ),
-                                                },
-                                                px(0.0),
-                                                if index == find_active {
-                                                    gpui::rgba(0xff8c0080)
-                                                } else {
-                                                    gpui::rgba(0xffe00059)
-                                                },
-                                                px(if index == find_active { 2.0 } else { 0.0 }),
-                                                gpui::transparent_black(),
-                                                Default::default(),
-                                            ));
-                                        }
-                                        for rect in &highlight_rects {
-                                            let (ax, ay) = map(rect[0], rect[3]);
-                                            let (bx, by) = map(rect[2], rect[1]);
-                                            window.paint_quad(quad(
-                                                Bounds {
-                                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
-                                                    size: size(
-                                                        px((bx - ax).abs().max(1.0)),
-                                                        px((by - ay).abs().max(1.0)),
-                                                    ),
-                                                },
-                                                px(0.0),
-                                                gpui::yellow().opacity(0.35),
-                                                px(0.0),
-                                                gpui::transparent_black(),
-                                                Default::default(),
-                                            ));
-                                        }
-                                        for rect in &selection_rects {
-                                            let (ax, ay) = map(rect[0], rect[3]);
-                                            let (bx, by) = map(rect[2], rect[1]);
-                                            window.paint_quad(quad(
-                                                Bounds {
-                                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
-                                                    size: size(
-                                                        px((bx - ax).abs().max(1.0)),
-                                                        px((by - ay).abs().max(1.0)),
-                                                    ),
-                                                },
-                                                px(2.0),
-                                                gpui::blue().opacity(0.25),
-                                                px(0.0),
-                                                gpui::transparent_black(),
-                                                Default::default(),
-                                            ));
-                                        }
-                                        for (index, widget) in widgets.iter().enumerate() {
-                                            let (ax, ay) = map(widget.rect[0], widget.rect[3]);
-                                            let (bx, by) = map(widget.rect[2], widget.rect[1]);
-                                            let active = editing == Some(index);
-                                            window.paint_quad(quad(
-                                                Bounds {
-                                                    origin: point(px(ax.min(bx)), px(ay.min(by))),
-                                                    size: size(
-                                                        px((bx - ax).abs().max(1.0)),
-                                                        px((by - ay).abs().max(1.0)),
-                                                    ),
-                                                },
-                                                px(0.0),
-                                                if active {
-                                                    gpui::yellow().opacity(0.25)
-                                                } else {
-                                                    gpui::transparent_black()
-                                                },
-                                                px(1.0),
-                                                if active { rgb(0xffd030) } else { rgb(0xffa500) },
-                                                Default::default(),
-                                            ));
-                                        }
-                                        for line in &ink_lines {
-                                            if line.len() < 2 {
-                                                continue;
-                                            }
-                                            let mut builder = gpui::PathBuilder::stroke(px(2.0));
-                                            for (index, cell) in line.iter().enumerate() {
-                                                let (x, y) = map(cell.0, cell.1);
-                                                if index == 0 {
-                                                    builder.move_to(point(px(x), px(y)));
-                                                } else {
-                                                    builder.line_to(point(px(x), px(y)));
-                                                }
-                                            }
-                                            if let Ok(path) = builder.build() {
-                                                window.paint_path(path, rgb(0xd04040));
-                                            }
-                                        }
-                                        for rect in &caret_rects {
-                                            let (x0, y0) = map(rect[0], rect[1]);
-                                            let (x1, y1) = map(rect[2], rect[3]);
-                                            let top = y0.min(y1);
-                                            let height = (y1 - y0).abs().max(1.0);
-                                            let x = (x0 + x1) / 2.0;
-                                            window.paint_quad(quad(
-                                                Bounds {
-                                                    origin: point(px(x - 0.75), px(top)),
-                                                    size: size(px(1.5), px(height)),
-                                                },
-                                                px(0.0),
-                                                rgb(0xd04040),
-                                                px(0.0),
-                                                gpui::transparent_black(),
-                                                Default::default(),
-                                            ));
-                                        }
-                                    }
-
-                                    let down = paint_entity.clone();
-                                    window.on_mouse_event(
-                                        move |event: &MouseDownEvent, _, window, cx| {
-                                            if event.button != MouseButton::Left {
-                                                return;
-                                            }
-                                            let local = (
-                                                f32::from(event.position.x),
-                                                f32::from(event.position.y),
-                                            );
-                                            window.activate_window();
-                                            x11_focus::activate();
-                                            down.update(cx, |view, cx| {
-                                                if let Some(handle) = &view.focus_handle {
-                                                    window.focus(handle);
-                                                }
-                                                let pt = view.to_points(
-                                                    local,
-                                                    (
-                                                        f32::from(bounds.origin.x),
-                                                        f32::from(bounds.origin.y),
-                                                    ),
-                                                );
-                                                if view.mode == Mode::Select {
-                                                    if let Some(index) = view.hit_widget(pt) {
-                                                        view.start_edit(index, cx);
-                                                        return;
-                                                    }
-                                                    if let Some(index) = view.hit_link(pt) {
-                                                        view.follow_link(index, cx);
-                                                        return;
-                                                    }
-                                                }
-                                                view.begin_drag(pt);
-                                                cx.notify();
-                                            });
-                                        },
-                                    );
-                                    let drag = paint_entity.clone();
-                                    window.on_mouse_event(
-                                        move |event: &MouseMoveEvent, _, _, cx| {
-                                            if event.pressed_button != Some(MouseButton::Left) {
-                                                return;
-                                            }
-                                            let local = (
-                                                f32::from(event.position.x),
-                                                f32::from(event.position.y),
-                                            );
-                                            drag.update(cx, |view, cx| {
-                                                if view.selection.is_none() && view.draft.is_none()
-                                                {
-                                                    return;
-                                                }
-                                                let pt = view.to_points(
-                                                    local,
-                                                    (
-                                                        f32::from(bounds.origin.x),
-                                                        f32::from(bounds.origin.y),
-                                                    ),
-                                                );
-                                                view.drag_to(pt);
-                                                cx.notify();
-                                            });
-                                        },
-                                    );
-                                    let up = paint_entity.clone();
-                                    window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
-                                        up.update(cx, |view, cx| {
-                                            view.end_drag();
-                                            cx.notify();
-                                        });
-                                    });
-                                },
-                            )
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
-                        )
+                        .child(self.interaction_layer(entity.clone(), cx))
                         .children(stamp_overlays.into_iter().map(|(rect, text)| {
                             let mut top_left = tiny_skia::Point::from_xy(rect[0], rect[3]);
                             let mut bottom_right = tiny_skia::Point::from_xy(rect[2], rect[1]);

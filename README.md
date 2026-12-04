@@ -39,7 +39,9 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
   only the pages in the viewport (+-1) are rasterised, at the current zoom, on
   the background executor.  Images are cached and pages three or more away are
   dropped, so memory stays near a handful of pages.  Clicking a page focuses it
-  (blue border); editing still happens in the paged view.
+  (blue border) and it carries the full interaction layer: selection, ink,
+  form fields, link hits, find and highlight overlays all work on the focused
+  page.  Other pages are plain bitmaps until clicked.
 - Open (or Ctrl+O) asks the system file chooser (xdg-desktop-portal) and loads
   the picked PDF into the same window; the previous document's annotations,
   form values and caches are dropped while the window keeps its focus.
