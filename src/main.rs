@@ -177,6 +177,7 @@ struct Viewer {
     page_tops: Vec<f32>,
     last_scroll_y: f32,
     scroll_ticker: bool,
+    last_range: (usize, usize),
     transform: Option<tiny_skia::Transform>,
     rendering: bool,
     pending: bool,
@@ -247,6 +248,7 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         page_tops: Vec::new(),
         last_scroll_y: 0.0,
         scroll_ticker: false,
+        last_range: (usize::MAX, usize::MAX),
         transform: None,
         rendering: false,
         pending: false,
@@ -1079,9 +1081,22 @@ impl Viewer {
         if last < first {
             last = first;
         }
-        let render_first = first.saturating_sub(1);
-        let render_last = (last + 1).min(last_page);
+        if (first, last) != self.last_range {
+            eprintln!(
+                "torcular-gui: continuous offset={offset_y:.1} viewport={viewport_height:.1} visible={first}..={last} content={:.1} max_offset={:?}",
+                self.page_tops[last_page] + self.page_metrics[last_page].1,
+                self.scroll.max_offset()
+            );
+            self.last_range = (first, last);
+        }
+        let render_first = first
+            .saturating_sub(1)
+            .min(self.page.saturating_sub(2));
+        let render_last = (last + 1).max(self.page + 2).min(last_page);
         self.request_page_images(render_first, render_last, cx);
+        let focused_first = self.page.saturating_sub(2);
+        let focused_last = (self.page + 2).min(last_page);
+        self.request_page_images(focused_first, focused_last, cx);
         let keep_first = first.saturating_sub(3) as u32;
         let keep_last = self.pages[(last + 3).min(last_page)].index;
         self.page_images
@@ -1139,6 +1154,7 @@ impl Viewer {
         }
         div()
             .flex_1()
+            .min_h(px(0.0))
             .id("continuous-scroll")
             .track_scroll(&self.scroll)
             .overflow_scroll()
