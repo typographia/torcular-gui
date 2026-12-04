@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent,
+    App, Application, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, PathPromptOptions,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage,
     SharedString, Window, WindowBounds, WindowOptions, canvas, div, img, point, prelude::*, px,
     quad, rgb, size,
@@ -525,6 +525,44 @@ impl Viewer {
             .rev()
             .find(|entry| entry.page == page && (entry.dpi - dpi).abs() < 0.01)
             .cloned()
+    }
+
+    fn load_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let focus = self.focus_handle.clone();
+        match open(&path, None) {
+            Ok(viewer) => {
+                *self = viewer;
+                self.focus_handle = focus;
+                self.status = Some(format!("opened {path}"));
+                self.request_render(cx);
+            }
+            Err(error) => self.status = Some(format!("open failed: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn prompt_open(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("Open")),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        this.load_path(path.to_string_lossy().into_owned(), cx);
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => this.status = Some(format!("open failed: {error}")),
+                Err(error) => this.status = Some(format!("open failed: {error}")),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn request_render(&mut self, cx: &mut Context<Self>) {
@@ -1240,6 +1278,7 @@ impl Viewer {
                     self.refresh_find();
                     cx.notify();
                 }
+                "o" => self.prompt_open(cx),
                 _ => {}
             }
             return;
@@ -1532,6 +1571,11 @@ impl Render for Viewer {
                 .gap_2()
                 .px_3()
                 .py_2()
+                .child(
+                    button("open", "Open").on_click(cx.listener(|this, _, _, cx| {
+                        this.prompt_open(cx);
+                    })),
+                )
                 .child(
                     button("prev", "Prev").on_click(cx.listener(|this, _, _, cx| {
                         this.step(-1, cx);

@@ -35,6 +35,9 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 - Links: clicking a /Link annotation jumps to its internal page or opens the
   URI with the platform handler; unsupported targets are reported in the
   status bar.
+- Open (or Ctrl+O) asks the system file chooser (xdg-desktop-portal) and loads
+  the picked PDF into the same window; the previous document's annotations,
+  form values and caches are dropped while the window keeps its focus.
 - Pages opens a thumbnail strip: page bitmaps are rendered in the background
   at 24 dpi for the current page +-8 (pages further away keep a numbered
   placeholder) and clicking one jumps to that page.  It and Contents share the
