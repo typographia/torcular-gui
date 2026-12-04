@@ -35,6 +35,11 @@ LIBRARY_PATH=/tmp/xkblib cargo build -p torcular-gui
 - Links: clicking a /Link annotation jumps to its internal page or opens the
   URI with the platform handler; unsupported targets are reported in the
   status bar.
+- Scroll/Paged toggles a continuous view: every page is stacked vertically and
+  only the pages in the viewport (+-1) are rasterised, at the current zoom, on
+  the background executor.  Images are cached and pages three or more away are
+  dropped, so memory stays near a handful of pages.  Clicking a page focuses it
+  (blue border); editing still happens in the paged view.
 - Open (or Ctrl+O) asks the system file chooser (xdg-desktop-portal) and loads
   the picked PDF into the same window; the previous document's annotations,
   form values and caches are dropped while the window keeps its focus.

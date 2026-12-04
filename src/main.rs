@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, PathPromptOptions,
+    App, Application, Bounds, ClipboardItem, Context, Div, FocusHandle, KeyDownEvent,
+    PathPromptOptions, ScrollHandle,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Render, RenderImage,
     SharedString, Window, WindowBounds, WindowOptions, canvas, div, img, point, prelude::*, px,
     quad, rgb, size,
@@ -48,6 +49,8 @@ struct InkStroke {
     page: u32,
     points: Vec<(f32, f32)>,
 }
+
+const PAGE_GAP: f32 = 12.0;
 
 #[derive(Clone)]
 struct OutlineRow {
@@ -166,6 +169,12 @@ struct Viewer {
     sidebar_open: bool,
     thumbs_open: bool,
     thumbs: Vec<(u32, Arc<RenderImage>)>,
+    continuous: bool,
+    scroll: ScrollHandle,
+    page_images: Vec<(u32, f32, Arc<RenderImage>)>,
+    page_rendering: Vec<u32>,
+    page_metrics: Vec<(f32, f32)>,
+    page_tops: Vec<f32>,
     transform: Option<tiny_skia::Transform>,
     rendering: bool,
     pending: bool,
@@ -228,6 +237,12 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         sidebar_open: false,
         thumbs_open: false,
         thumbs: Vec::new(),
+        continuous: false,
+        scroll: ScrollHandle::new(),
+        page_images: Vec::new(),
+        page_rendering: Vec::new(),
+        page_metrics: Vec::new(),
+        page_tops: Vec::new(),
         transform: None,
         rendering: false,
         pending: false,
@@ -373,6 +388,21 @@ fn select_text(lines: &[PageLine], rect: [f32; 4]) -> (String, usize) {
 }
 
 fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raster, String> {
+    render_page(document, page, dpi, true)
+}
+
+/// Bitmap only: skips glyph cells, widgets and links, which is all a thumbnail
+/// or a page in the continuous view needs.
+fn render_page_image(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raster, String> {
+    render_page(document, page, dpi, false)
+}
+
+fn render_page(
+    document: &Document,
+    page: &PageInfo,
+    dpi: f32,
+    details: bool,
+) -> Result<Raster, String> {
     let mut interpreter =
         Interpreter::for_page(document, page.object_id, page.index, page.page_box.clone());
     interpreter
@@ -382,7 +412,7 @@ fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raste
     let _ = interpreter.run_annotations(document, page.object_id, &search);
     let (layout, list) = interpreter.finish_page();
     let mut cells: Vec<PageLine> = Vec::new();
-    for (bbox, glyph) in layout.bboxes.iter().zip(&layout.glyphs) {
+    for (bbox, glyph) in layout.bboxes.iter().zip(&layout.glyphs).filter(|_| details) {
         let text = layout.text(glyph.text);
         if text.is_empty() || text.chars().all(char::is_control) {
             continue;
@@ -414,6 +444,7 @@ fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raste
     }
     let widgets = torcular_write::annotation::page_widgets(document, page.index, page.object_id)
         .into_iter()
+        .filter(|_| details)
         .filter_map(|widget| {
             let name = widget.name.clone()?;
             if widget.hidden {
@@ -440,6 +471,7 @@ fn render_raster(document: &Document, page: &PageInfo, dpi: f32) -> Result<Raste
         .collect();
     let links = torcular_content::document_links(document)
         .into_iter()
+        .filter(|_| details)
         .filter(|link| link.page == page.index)
         .map(|link| {
             let point = |value: i64| value as f32 / 1_000_000.0;
@@ -641,6 +673,9 @@ impl Viewer {
 
     fn zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
         self.dpi = (self.dpi * factor).clamp(36.0, 288.0);
+        if self.continuous {
+            self.refresh_page_metrics();
+        }
         self.request_render(cx);
         cx.notify();
     }
@@ -897,6 +932,178 @@ impl Viewer {
         cx.notify();
     }
 
+    fn refresh_page_metrics(&mut self) {
+        self.page_metrics.clear();
+        self.page_tops.clear();
+        let mut y = 0.0;
+        for info in &self.pages {
+            let viewport = torcular_render::Viewport::from_page_box(&info.page_box, self.dpi);
+            let width = viewport.pixel_width() as f32;
+            let height = viewport.pixel_height() as f32;
+            self.page_tops.push(y);
+            self.page_metrics.push((width, height));
+            y += height + PAGE_GAP;
+        }
+    }
+
+    fn set_continuous(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.continuous = on;
+        if on {
+            self.refresh_page_metrics();
+            self.page_images
+                .retain(|(_, dpi, _)| (*dpi - self.dpi).abs() < 0.5);
+        }
+        self.status = Some(if on {
+            "continuous scrolling; click a page to focus it".to_string()
+        } else {
+            "paged view".to_string()
+        });
+        cx.notify();
+    }
+
+    /// Renders the pages needed by the continuous view, one task per page.
+    fn request_page_images(&mut self, first: usize, last: usize, cx: &mut Context<Self>) {
+        for position in first..=last.min(self.pages.len().saturating_sub(1)) {
+            let info = self.pages[position].clone();
+            if self
+                .page_images
+                .iter()
+                .any(|(page, dpi, _)| *page == info.index && (*dpi - self.dpi).abs() < 0.5)
+            {
+                continue;
+            }
+            if self.page_rendering.contains(&info.index) {
+                continue;
+            }
+            self.page_rendering.push(info.index);
+            let document = self.document.clone();
+            let dpi = self.dpi;
+            let page_index = info.index;
+            let render_info = info.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { render_page_image(&document, &render_info, dpi) });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |this, cx| {
+                    this.page_rendering.retain(|page| *page != page_index);
+                    if let Ok(raster) = result {
+                        if let Some(buffer) =
+                            RgbaImage::from_raw(raster.width, raster.height, raster.rgba)
+                        {
+                            this.page_images.retain(|(page, rendered_dpi, _)| {
+                                !(*page == page_index && (*rendered_dpi - dpi).abs() < 0.5)
+                            });
+                            this.page_images.push((
+                                page_index,
+                                dpi,
+                                Arc::new(RenderImage::new(vec![Frame::new(buffer)])),
+                            ));
+                            cx.notify();
+                        }
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn render_continuous(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        if self.page_metrics.len() != self.pages.len() {
+            self.refresh_page_metrics();
+        }
+        let viewport_height = f32::from(window.viewport_size().height).max(1.0);
+        let offset_y = f32::from(self.scroll.offset().y).max(0.0);
+        let last_page = self.pages.len().saturating_sub(1);
+        let mut first = last_page;
+        for position in 0..self.pages.len() {
+            if self.page_tops[position] + self.page_metrics[position].1 >= offset_y {
+                first = position;
+                break;
+            }
+        }
+        let mut last = first;
+        for position in (first..self.pages.len()).rev() {
+            if self.page_tops[position] <= offset_y + viewport_height {
+                last = position;
+                break;
+            }
+        }
+        if last < first {
+            last = first;
+        }
+        let render_first = first.saturating_sub(1);
+        let render_last = (last + 1).min(last_page);
+        self.request_page_images(render_first, render_last, cx);
+        let keep_first = first.saturating_sub(3) as u32;
+        let keep_last = self.pages[(last + 3).min(last_page)].index;
+        self.page_images
+            .retain(|(page, _, _)| *page >= keep_first && *page <= keep_last);
+        let current_index = self.pages[self.page].index;
+        let mut column = div().flex().flex_col().items_center().gap(px(PAGE_GAP));
+        if render_first > 0 {
+            column = column.child(div().h(px(self.page_tops[render_first])));
+        }
+        for position in render_first..=render_last {
+            let info = self.pages[position].clone();
+            let (width, height) = self.page_metrics[position];
+            let page_index = info.index;
+            let current = page_index == current_index;
+            let image = self
+                .page_images
+                .iter()
+                .find(|(page, dpi, _)| *page == page_index && (*dpi - self.dpi).abs() < 0.5)
+                .map(|(_, _, image)| image.clone());
+            let page = div()
+                .id(SharedString::from(format!("continuous-{page_index}")))
+                .relative()
+                .w(px(width))
+                .h(px(height))
+                .bg(rgb(0xffffff))
+                .border_1()
+                .border_color(if current {
+                    rgb(0x4a8cff)
+                } else {
+                    rgb(0x3a3a44)
+                })
+                .children(
+                    image
+                        .map(|image| img(image).absolute().top_0().left_0().w(px(width)).h(px(height)).object_fit(ObjectFit::Fill)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .px_1()
+                        .bg(rgb(0xd8d8d8))
+                        .text_color(rgb(0x202020))
+                        .text_xs()
+                        .child(SharedString::from(format!("{page_index}"))),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.jump_to_page(page_index, cx)));
+            column = column.child(page);
+        }
+        let content_height = self.page_tops[render_last] + self.page_metrics[render_last].1 + PAGE_GAP;
+        let total_height = self.page_tops[last_page] + self.page_metrics[last_page].1 + PAGE_GAP;
+        let tail = (total_height - content_height).max(0.0);
+        if tail > 0.0 {
+            column = column.child(div().h(px(tail)));
+        }
+        div()
+            .flex_1()
+            .id("continuous-scroll")
+            .track_scroll(&self.scroll)
+            .overflow_scroll()
+            .py_2()
+            .child(column)
+    }
+
     /// Renders low-dpi thumbnails for the pages around the current one.  Older
     /// pages keep their bitmaps, so scrolling back is instant.
     fn request_thumbnails(&mut self, cx: &mut Context<Self>) {
@@ -916,7 +1123,7 @@ impl Viewer {
             let document = self.document.clone();
             let task = cx
                 .background_executor()
-                .spawn(async move { render_raster(&document, &info, THUMB_DPI) });
+                .spawn(async move { render_page_image(&document, &info, THUMB_DPI) });
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 this.update(cx, |this, cx| {
@@ -1352,7 +1559,7 @@ impl Viewer {
 }
 
 impl Render for Viewer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page_number = self.pages[self.page].index;
         let mode = match self.mode {
             Mode::Select => "select",
@@ -1628,6 +1835,14 @@ impl Render for Viewer {
                         cx.notify();
                     })),
                 )
+                .child(
+                    button("scroll", if self.continuous { "Paged" } else { "Scroll" }).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let next = !this.continuous;
+                            this.set_continuous(next, cx);
+                        }),
+                    ),
+                )
                 .child(button("pages", "Pages").on_click(cx.listener(|this, _, _, cx| {
                     this.thumbs_open = !this.thumbs_open;
                     if this.thumbs_open {
@@ -1659,7 +1874,9 @@ impl Render for Viewer {
                         .then(|| div().child(SharedString::from(find_line))),
                 ),
         )
-        .child(
+        .child(if self.continuous {
+            self.render_continuous(window, cx)
+        } else {
             div()
                 .flex_1()
                 .id("page-scroll")
@@ -1964,7 +2181,8 @@ impl Render for Viewer {
                                     .child(SharedString::from(text))
                             },
                         )),
-                ),
+                )
+        }
         )
         .child(
             div()
@@ -2096,6 +2314,7 @@ fn main() {
     let mut find_query = None;
     let mut dump_outline = false;
     let mut thumb_page = None;
+    let mut start_continuous = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--selftest" => selftest = true,
@@ -2104,6 +2323,7 @@ fn main() {
             "--find" => find_query = args.next(),
             "--outline" => dump_outline = true,
             "--thumb" => thumb_page = args.next().and_then(|value| value.parse::<u32>().ok()),
+            "--scroll" => start_continuous = true,
             "--snap" => {
                 snap = args.next().and_then(|value| {
                     let parts = value
@@ -2300,6 +2520,10 @@ fn main() {
             raster.widgets.len()
         );
         return;
+    }
+    if start_continuous {
+        viewer.continuous = true;
+        viewer.refresh_page_metrics();
     }
     let initial = render_raster(&viewer.document, &viewer.pages[viewer.page], viewer.dpi);
     match initial {
