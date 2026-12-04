@@ -175,6 +175,8 @@ struct Viewer {
     page_rendering: Vec<u32>,
     page_metrics: Vec<(f32, f32)>,
     page_tops: Vec<f32>,
+    last_scroll_y: f32,
+    scroll_ticker: bool,
     transform: Option<tiny_skia::Transform>,
     rendering: bool,
     pending: bool,
@@ -243,6 +245,8 @@ fn open(path: &str, page_number: Option<u32>) -> Result<Viewer, String> {
         page_rendering: Vec::new(),
         page_metrics: Vec::new(),
         page_tops: Vec::new(),
+        last_scroll_y: 0.0,
+        scroll_ticker: false,
         transform: None,
         rendering: false,
         pending: false,
@@ -952,6 +956,12 @@ impl Viewer {
             self.refresh_page_metrics();
             self.page_images
                 .retain(|(_, dpi, _)| (*dpi - self.dpi).abs() < 0.5);
+            if !self.scroll_ticker {
+                self.scroll_ticker = true;
+                self.start_scroll_ticker(cx);
+            }
+        } else {
+            self.scroll_ticker = false;
         }
         self.status = Some(if on {
             "continuous scrolling; click a page to focus it".to_string()
@@ -959,6 +969,34 @@ impl Viewer {
             "paged view".to_string()
         });
         cx.notify();
+    }
+
+    /// Scrolling only translates the existing frame, so nothing would ask for
+    /// the pages that scrolled into view.  Poll the scroll offset while the
+    /// continuous view is on and repaint when it moves.
+    fn start_scroll_ticker(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    if !this.continuous {
+                        return false;
+                    }
+                    let y = f32::from(this.scroll.offset().y);
+                    if (y - this.last_scroll_y).abs() > 0.5 {
+                        this.last_scroll_y = y;
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
     }
 
     /// Renders the pages needed by the continuous view, one task per page.
@@ -1016,6 +1054,10 @@ impl Viewer {
     ) -> gpui::Stateful<Div> {
         if self.page_metrics.len() != self.pages.len() {
             self.refresh_page_metrics();
+        }
+        if !self.scroll_ticker {
+            self.scroll_ticker = true;
+            self.start_scroll_ticker(cx);
         }
         let viewport_height = f32::from(window.viewport_size().height).max(1.0);
         let offset_y = f32::from(self.scroll.offset().y).max(0.0);
@@ -2315,6 +2357,7 @@ fn main() {
     let mut dump_outline = false;
     let mut thumb_page = None;
     let mut start_continuous = false;
+    let mut image_page = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--selftest" => selftest = true,
@@ -2324,6 +2367,7 @@ fn main() {
             "--outline" => dump_outline = true,
             "--thumb" => thumb_page = args.next().and_then(|value| value.parse::<u32>().ok()),
             "--scroll" => start_continuous = true,
+            "--image" => image_page = args.next().and_then(|value| value.parse::<u32>().ok()),
             "--snap" => {
                 snap = args.next().and_then(|value| {
                     let parts = value
@@ -2360,6 +2404,20 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(page) = image_page {
+        let Some(info) = viewer.pages.iter().find(|info| info.index == page).cloned() else {
+            eprintln!("torcular-gui: no page {page}");
+            std::process::exit(1);
+        };
+        match render_page_image(&viewer.document, &info, viewer.dpi) {
+            Ok(raster) => println!("image page {page}: {}x{}", raster.width, raster.height),
+            Err(error) => {
+                eprintln!("torcular-gui: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Some(page) = thumb_page {
         let Some(info) = viewer.pages.iter().find(|info| info.index == page).cloned() else {
             eprintln!("torcular-gui: no page {page}");
