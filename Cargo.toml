@@ -1,10 +1,11 @@
 [package]
 name = "torcular-gui"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+description = "The Torcular desktop viewer: gpui shell, wgpu painting and a CPU fallback."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/torcular-gui"
+rust-version = "1.88"
 
 [[bin]]
 name = "torcular-gui"
@@ -14,17 +15,21 @@ path = "src/main.rs"
 gpui = { version = "0.2", default-features = false, features = ["x11", "wayland"] }
 libc = "=0.2.189"
 image = { version = "0.25", default-features = false, features = ["png"] }
-torcular-syntax = { path = "../torcular-syntax" }
-torcular-content = { path = "../torcular-content" }
-torcular-display = { path = "../torcular-display" }
-torcular-render = { path = "../torcular-render" }
-torcular-gpu = { path = "../torcular-gpu", optional = true }
-torcular-write = { path = "../torcular-write" }
-tiny-skia = "0.12"
+torcular-syntax = { git = "https://github.com/typographia/torcular-syntax.git", rev = "32d00380acef207583580c6649ad647c29be82ed" }
+torcular-content = { git = "https://github.com/typographia/torcular-content.git", rev = "821f323bf648e3041ced5e6ada6101a5e236e25c" }
+torcular-display = { git = "https://github.com/typographia/torcular-display.git", rev = "42d632a716f85ffb95b8811418af9691966c3a80" }
+torcular-render = { git = "https://github.com/typographia/torcular-render.git", rev = "0c6f1f7293d061487af0243408c4a970d592c8fc" }
+torcular-gpu = { git = "https://github.com/typographia/torcular-gpu.git", rev = "6c91377b54a0edbe1fef1e194f72919c1c634a14", optional = true }
+torcular-write = { git = "https://github.com/typographia/torcular-write.git", rev = "91fad16845b8b12e3ab815861c250f9b9d275efc" }
+tiny-skia = { git = "https://github.com/typographia/tiny-skia.git", rev = "7df14f8641efbc712b0c79adf5c05b07b3679fc5" }
 x11rb = "0.13"
 
 [features]
-# Native builds paint through wgpu by default; the CPU rasteriser stays as the
-# fallback when no adapter is available.
 default = ["gpu"]
 gpu = ["dep:torcular-gpu"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
